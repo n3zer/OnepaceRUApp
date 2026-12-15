@@ -1,0 +1,577 @@
+mod mpv;
+mod surface;
+
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, MutexGuard},
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use tauri::{Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
+
+use crate::{BridgeResult, bridge};
+use mpv::{Mpv, Update};
+
+const LABEL: &str = "player";
+const MIN_SPEED: f64 = 0.5;
+const MAX_SPEED: f64 = 3.0;
+
+#[derive(Clone, Default)]
+pub(super) struct Player {
+    data: Arc<Mutex<Inner>>,
+    lifecycle: Arc<tokio::sync::Mutex<()>>,
+}
+
+#[derive(Default)]
+struct Inner {
+    media: Option<(PathBuf, String)>,
+    surface: Option<surface::Surface>,
+    session: Option<Session>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+pub(super) struct Viewport {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+}
+
+impl Viewport {
+    fn validate(self) -> Result<()> {
+        ensure!(
+            (0..=32_768).contains(&self.x)
+                && (0..=32_768).contains(&self.y)
+                && (1..=32_768).contains(&self.width)
+                && (1..=32_768).contains(&self.height),
+            "Invalid video viewport"
+        );
+        Ok(())
+    }
+}
+
+impl Player {
+    fn lock(&self) -> Result<MutexGuard<'_, Inner>> {
+        self.data
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Player state is unavailable"))
+    }
+
+    pub async fn open(&self, app: &tauri::AppHandle, path: PathBuf, title: String) -> Result<()> {
+        let _operation = self.lifecycle.lock().await;
+        let existing = app.get_webview_window(LABEL);
+        {
+            let mut player = self.lock()?;
+            if let Some(session) = &mut player.session {
+                session.load(&path, &title)?;
+            }
+            player.media = Some((path, title));
+        }
+        if let Some(window) = existing {
+            window.unminimize()?;
+            window.set_focus()?;
+            return Ok(());
+        }
+        let window = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("player.html".into()))
+            .title("OnePace Sync · Player")
+            .inner_size(1080.0, 745.0)
+            .min_inner_size(590.0, 450.0)
+            .build()?;
+        let player = self.clone();
+        let owner = window.clone();
+        window.on_window_event(move |event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let player = player.clone();
+                let owner = owner.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _operation = player.lifecycle.lock().await;
+                    let session = player
+                        .lock()
+                        .ok()
+                        .and_then(|mut data| std::mem::take(&mut *data).session);
+                    // mpv can send window messages while tearing down. Leave the
+                    // Tauri UI thread free and keep the parent alive until it exits.
+                    let _ = tauri::async_runtime::spawn_blocking(move || drop(session)).await;
+                    let _ = owner.destroy();
+                });
+            }
+        });
+        Ok(())
+    }
+
+    async fn attach(&self, window: &WebviewWindow, rect: Viewport) -> Result<()> {
+        require_player(window)?;
+        rect.validate()?;
+        let _operation = self.lifecycle.lock().await;
+        let (existing, (path, title)) = {
+            let data = self.lock()?;
+            let path = data.media.clone().context("No playback file selected")?;
+            (data.surface, path)
+        };
+        let surface = surface::position(window, existing, rect).await?;
+        let mut data = self.lock()?;
+        data.surface = Some(surface);
+        if data.session.is_none() {
+            let mut session = Session::new(surface.id())?;
+            session.load(&path, &title)?;
+            data.session = Some(session);
+        }
+        Ok(())
+    }
+
+    fn with_session<T>(&self, run: impl FnOnce(&mut Session) -> Result<T>) -> Result<T> {
+        let mut data = self.lock()?;
+        run(data
+            .session
+            .as_mut()
+            .context("The native player has not started")?)
+    }
+}
+
+fn require_player(window: &WebviewWindow) -> Result<()> {
+    ensure!(
+        window.label() == LABEL,
+        "The command belongs to the player window"
+    );
+    Ok(())
+}
+
+#[tauri::command]
+pub(super) async fn player_attach(
+    window: WebviewWindow,
+    player: State<'_, Player>,
+    rect: Viewport,
+) -> BridgeResult<()> {
+    bridge(player.attach(&window, rect).await)
+}
+
+#[tauri::command]
+pub(super) async fn player_state(
+    window: WebviewWindow,
+    player: State<'_, Player>,
+) -> BridgeResult<PlaybackState> {
+    bridge((|| {
+        require_player(&window)?;
+        player.with_session(|session| {
+            session.drain(&window)?;
+            session.state(&window)
+        })
+    })())
+}
+
+#[tauri::command]
+pub(super) async fn player_control(
+    window: WebviewWindow,
+    player: State<'_, Player>,
+    control: Control,
+) -> BridgeResult<PlaybackState> {
+    bridge((|| {
+        require_player(&window)?;
+        player.with_session(|session| {
+            session.drain(&window)?;
+            session.control(control, &window)?;
+            session.state(&window)
+        })
+    })())
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(super) enum Control {
+    TogglePause,
+    Seek { seconds: f64 },
+    Jump { seconds: f64 },
+    Volume { value: f64 },
+    ToggleMute,
+    Speed { value: f64 },
+    SpeedStep { direction: i8 },
+    Audio { mode: AudioMode },
+    Subtitle { id: Option<i64> },
+    Chapter { index: usize },
+    Fullscreen,
+    ExitFullscreen,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum AudioMode {
+    Russian,
+    Japanese,
+    StereoAb,
+}
+
+#[derive(Clone, Serialize)]
+struct Subtitle {
+    id: i64,
+    label: String,
+}
+
+#[derive(Clone, Serialize)]
+struct Chapter {
+    index: usize,
+    title: String,
+    seconds: f64,
+}
+
+#[derive(Serialize)]
+pub(super) struct PlaybackState {
+    title: String,
+    embedded: bool,
+    loaded: bool,
+    error: Option<String>,
+    position: f64,
+    duration: f64,
+    paused: bool,
+    muted: bool,
+    volume: f64,
+    speed: f64,
+    fullscreen: bool,
+    russian_available: bool,
+    japanese_available: bool,
+    audio_mode: Option<AudioMode>,
+    subtitles: Vec<Subtitle>,
+    subtitle: Option<i64>,
+    chapters: Vec<Chapter>,
+    chapter: Option<usize>,
+}
+
+#[derive(Default)]
+struct AudioTracks {
+    russian: Option<i64>,
+    japanese: Option<i64>,
+}
+
+struct Session {
+    mpv: Mpv,
+    embedded: bool,
+    title: String,
+    loaded: bool,
+    error: Option<String>,
+    audio: AudioTracks,
+    stereo_ab: bool,
+    subtitles: Vec<Subtitle>,
+    chapters: Vec<Chapter>,
+}
+
+impl Session {
+    fn new(wid: Option<u32>) -> Result<Self> {
+        Ok(Self {
+            mpv: Mpv::new(wid)?,
+            embedded: wid.is_some(),
+            title: String::new(),
+            loaded: false,
+            error: None,
+            audio: AudioTracks::default(),
+            stereo_ab: false,
+            subtitles: Vec::new(),
+            chapters: Vec::new(),
+        })
+    }
+
+    fn load(&mut self, path: &Path, title: &str) -> Result<()> {
+        let file = path
+            .to_str()
+            .context("Playback path must be valid Unicode")?;
+        if self.stereo_ab {
+            self.mpv.set("lavfi-complex", "")?;
+        }
+        // Drop events from the previous file before switching the media document.
+        self.mpv.updates();
+        self.mpv.set("aid", "auto")?;
+        self.mpv.set("sid", "auto")?;
+        self.mpv.set("pause", "no")?;
+        self.mpv.command(&["loadfile", file, "replace"])?;
+        self.title = title.to_owned();
+        self.loaded = false;
+        self.error = None;
+        self.audio = AudioTracks::default();
+        self.stereo_ab = false;
+        self.subtitles.clear();
+        self.chapters.clear();
+        Ok(())
+    }
+
+    fn media_loaded(&mut self) {
+        let mut audio = Vec::new();
+        let mut subtitles = Vec::new();
+        for index in 0..self
+            .mpv
+            .number::<usize>("track-list/count")
+            .unwrap_or_default()
+            .min(4096)
+        {
+            let key = format!("track-list/{index}");
+            let Some(id) = self.mpv.number::<i64>(&format!("{key}/id")) else {
+                continue;
+            };
+            let title = self.mpv.get(&format!("{key}/title")).unwrap_or_default();
+            let language = self.mpv.get(&format!("{key}/lang")).unwrap_or_default();
+            match self.mpv.get(&format!("{key}/type")).as_deref() {
+                Some("audio") => audio.push((
+                    id,
+                    language,
+                    title,
+                    self.mpv.flag(&format!("{key}/default")),
+                )),
+                Some("sub") => {
+                    let label = match (title.is_empty(), language.is_empty()) {
+                        (false, false) => format!("{title} · {language}"),
+                        (false, true) => title,
+                        (true, false) => language,
+                        _ => format!("Subtitle {id}"),
+                    };
+                    subtitles.push(Subtitle { id, label });
+                }
+                _ => {}
+            }
+        }
+        // Use real stream identities. Final MKVs generated by the pipeline have
+        // language tags; the title also identifies Russian dubs in older exports.
+        self.audio.russian = audio
+            .iter()
+            .filter(|(_, lang, title, _)| {
+                language_is(lang, &["ru", "rus"]) || title.eq_ignore_ascii_case("Russian dub")
+            })
+            .max_by_key(|track| track.3)
+            .map(|track| track.0);
+        self.audio.japanese = audio
+            .iter()
+            .filter(|(_, lang, _, _)| language_is(lang, &["ja", "jpn"]))
+            .max_by_key(|track| track.3)
+            .map(|track| track.0);
+        if self.audio.japanese.is_none() && audio.len() == 2 && self.audio.russian.is_some() {
+            self.audio.japanese = audio
+                .iter()
+                .find(|(id, lang, _, _)| {
+                    Some(*id) != self.audio.russian && matches!(lang.as_str(), "" | "und" | "unk")
+                })
+                .map(|track| track.0);
+        }
+        self.subtitles = subtitles;
+        self.chapters = (0..self
+            .mpv
+            .number::<usize>("chapter-list/count")
+            .unwrap_or_default()
+            .min(4096))
+            .filter_map(|index| {
+                let key = format!("chapter-list/{index}");
+                let seconds = self.mpv.number(&format!("{key}/time"))?;
+                let title = self
+                    .mpv
+                    .get(&format!("{key}/title"))
+                    .filter(|title| !title.is_empty())
+                    .unwrap_or_else(|| format!("Chapter {}", index + 1));
+                Some(Chapter {
+                    index,
+                    title,
+                    seconds,
+                })
+            })
+            .collect();
+        self.loaded = true;
+        self.error = None;
+    }
+
+    fn drain(&mut self, window: &WebviewWindow) -> Result<()> {
+        for update in self.mpv.updates() {
+            match update {
+                Update::Loaded => self.media_loaded(),
+                Update::Failed(error) => {
+                    self.loaded = false;
+                    self.error = Some(format!("libmpv could not play this MKV: {error}"));
+                }
+                Update::Shutdown => {
+                    self.loaded = false;
+                    self.error = Some(
+                        "The native playback window was closed. Reopen the player to continue."
+                            .into(),
+                    );
+                }
+                Update::Shortcut(binding) => match binding.as_str() {
+                    "onepace-speed-down" if self.loaded => self.step_speed(-1)?,
+                    "onepace-speed-up" if self.loaded => self.step_speed(1)?,
+                    "onepace-fullscreen" => self.fullscreen(window, None)?,
+                    "onepace-exit-fullscreen" => self.fullscreen(window, Some(false))?,
+                    _ => {}
+                },
+            }
+        }
+        Ok(())
+    }
+
+    fn state(&self, window: &WebviewWindow) -> Result<PlaybackState> {
+        let aid = self.mpv.number::<i64>("aid");
+        let audio_mode = if self.stereo_ab {
+            Some(AudioMode::StereoAb)
+        } else if aid.is_some() && aid == self.audio.russian {
+            Some(AudioMode::Russian)
+        } else if aid.is_some() && aid == self.audio.japanese {
+            Some(AudioMode::Japanese)
+        } else {
+            None
+        };
+        Ok(PlaybackState {
+            title: self.title.clone(),
+            embedded: self.embedded,
+            loaded: self.loaded,
+            error: self.error.clone(),
+            position: self.finite("time-pos", 0.0),
+            duration: self.finite("duration", 0.0),
+            paused: self.mpv.flag("pause"),
+            muted: self.mpv.flag("mute"),
+            volume: self.finite("volume", 100.0),
+            speed: self.finite("speed", 1.0),
+            fullscreen: self.is_fullscreen(window)?,
+            russian_available: self.audio.russian.is_some(),
+            japanese_available: self.audio.japanese.is_some(),
+            audio_mode,
+            subtitles: self.subtitles.clone(),
+            subtitle: self.mpv.number("sid"),
+            chapters: self.chapters.clone(),
+            chapter: self.mpv.number("chapter"),
+        })
+    }
+
+    fn finite(&self, property: &str, default: f64) -> f64 {
+        self.mpv
+            .number::<f64>(property)
+            .filter(|number| number.is_finite())
+            .unwrap_or(default)
+    }
+
+    fn step_speed(&mut self, direction: i8) -> Result<()> {
+        ensure!(
+            matches!(direction, -1 | 1),
+            "Invalid playback speed direction"
+        );
+        let current = self.finite("speed", 1.0);
+        self.speed(current + f64::from(direction) * 0.1)
+    }
+
+    fn speed(&mut self, value: f64) -> Result<()> {
+        ensure!(value.is_finite(), "Invalid playback speed");
+        self.mpv.set(
+            "speed",
+            &format!("{:.2}", value.clamp(MIN_SPEED, MAX_SPEED)),
+        )
+    }
+
+    fn is_fullscreen(&self, window: &WebviewWindow) -> Result<bool> {
+        if self.embedded {
+            Ok(window.is_fullscreen()?)
+        } else {
+            Ok(self.mpv.flag("fullscreen"))
+        }
+    }
+
+    fn fullscreen(&mut self, window: &WebviewWindow, target: Option<bool>) -> Result<()> {
+        let enabled = match target {
+            Some(value) => value,
+            None => !self.is_fullscreen(window)?,
+        };
+        if self.embedded {
+            window.set_fullscreen(enabled)?;
+            Ok(())
+        } else {
+            self.mpv
+                .set("fullscreen", if enabled { "yes" } else { "no" })
+        }
+    }
+
+    fn select_audio(&mut self, mode: AudioMode) -> Result<()> {
+        let id = match mode {
+            AudioMode::Russian => self.audio.russian.context("Russian dub is unavailable")?,
+            AudioMode::Japanese => self
+                .audio
+                .japanese
+                .context("Original Japanese is unavailable")?,
+            AudioMode::StereoAb => {
+                if self.stereo_ab {
+                    return Ok(());
+                }
+                let jp = self
+                    .audio
+                    .japanese
+                    .context("Stereo A/B requires original Japanese")?;
+                let ru = self
+                    .audio
+                    .russian
+                    .context("Stereo A/B requires a Russian dub")?;
+                ensure!(jp != ru, "Stereo A/B requires two distinct tracks");
+                self.mpv.set("lavfi-complex", &stereo_graph(jp, ru))?;
+                self.stereo_ab = true;
+                return Ok(());
+            }
+        };
+        if self.stereo_ab {
+            self.mpv.set("lavfi-complex", "")?;
+            self.stereo_ab = false;
+        }
+        self.mpv.set("aid", &id.to_string())
+    }
+
+    fn control(&mut self, control: Control, window: &WebviewWindow) -> Result<()> {
+        match control {
+            Control::Fullscreen => return self.fullscreen(window, None),
+            Control::ExitFullscreen => return self.fullscreen(window, Some(false)),
+            _ => ensure!(self.loaded, "Wait for the MKV to load"),
+        }
+        match control {
+            Control::TogglePause => {
+                if self.mpv.flag("eof-reached") {
+                    self.mpv.command(&["seek", "0", "absolute+exact"])?;
+                    self.mpv.set("pause", "no")
+                } else {
+                    self.mpv.command(&["cycle", "pause"])
+                }
+            }
+            Control::Seek { seconds } if seconds.is_finite() => self.mpv.command(&[
+                "seek",
+                &seconds
+                    .clamp(0.0, self.finite("duration", 0.0).max(0.0))
+                    .to_string(),
+                "absolute+exact",
+            ]),
+            Control::Jump { seconds } if seconds.is_finite() => {
+                self.mpv
+                    .command(&["seek", &seconds.clamp(-60.0, 60.0).to_string(), "relative"])
+            }
+            Control::Volume { value } if value.is_finite() => {
+                self.mpv.set("volume", &value.clamp(0.0, 100.0).to_string())
+            }
+            Control::ToggleMute => self.mpv.command(&["cycle", "mute"]),
+            Control::Speed { value } => self.speed(value),
+            Control::SpeedStep { direction } => self.step_speed(direction),
+            Control::Audio { mode } => self.select_audio(mode),
+            Control::Subtitle { id } => {
+                ensure!(
+                    id.is_none_or(|id| self.subtitles.iter().any(|track| track.id == id)),
+                    "Subtitle track is unavailable"
+                );
+                self.mpv
+                    .set("sid", &id.map_or_else(|| "no".into(), |id| id.to_string()))
+            }
+            Control::Chapter { index } => {
+                ensure!(
+                    self.chapters.iter().any(|chapter| chapter.index == index),
+                    "Chapter is unavailable"
+                );
+                self.mpv.set("chapter", &index.to_string())
+            }
+            _ => bail!("Invalid player control"),
+        }
+    }
+}
+
+fn language_is(language: &str, codes: &[&str]) -> bool {
+    let language = language.split(['-', '_']).next().unwrap_or_default();
+    codes.iter().any(|code| language.eq_ignore_ascii_case(code))
+}
+
+fn stereo_graph(jp: i64, ru: i64) -> String {
+    format!(
+        "[aid{jp}]aformat=channel_layouts=mono[jp];[aid{ru}]aformat=channel_layouts=mono[ru];[jp][ru]join=inputs=2:channel_layout=stereo:map=0.0-FL|1.0-FR[ao]"
+    )
+}

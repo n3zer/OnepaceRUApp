@@ -1,0 +1,13 @@
+[package]
+name = "storage"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+chrono.workspace = true
+core-types = { path = "../core-types" }
+sqlx = { workspace = true, features = ["chrono", "json", "migrate"] }
+thiserror.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

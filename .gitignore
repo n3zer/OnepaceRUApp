@@ -1,0 +1,5 @@
+/target
+*.db*
+jobs/
+.env
+/graphify-out/

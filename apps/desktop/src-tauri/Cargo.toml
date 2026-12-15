@@ -1,0 +1,34 @@
+[package]
+name = "onepace-desktop"
+version = "0.1.0"
+edition = "2024"
+
+# Keep Tauri and its platform dependencies out of the headless workspace.
+[workspace]
+resolver = "3"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+anyhow = "1"
+audio-engine = { path = "../../../crates/audio-engine" }
+chrono = "0.4"
+core-types = { path = "../../../crates/core-types" }
+libloading = "0.8"
+matcher = { path = "../../../crates/matcher" }
+pipeline = { path = "../../../crates/pipeline" }
+qa-auditor = { path = "../../../crates/qa-auditor" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sqlx = { version = "0.8", default-features = false, features = ["sqlite", "runtime-tokio", "macros"] }
+storage = { path = "../../../crates/storage" }
+tauri = { version = "2", features = [] }
+tempfile = "3"
+tokio = { version = "1", features = ["fs", "sync", "time"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging"] }
+
+[features]
+custom-protocol = ["tauri/custom-protocol"]

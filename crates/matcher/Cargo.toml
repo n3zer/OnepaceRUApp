@@ -1,0 +1,15 @@
+[package]
+name = "matcher"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+core-types = { path = "../core-types" }
+rayon.workspace = true
+rustfft = "6.4"
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+tempfile = "3"
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "process", "time"] }
