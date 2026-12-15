@@ -38,6 +38,7 @@ const MIN_PPM = 0.004
 const MAX_PPM = 1
 const DEFAULT_PPM = 0.03
 const AUDITION_DEBOUNCE_MS = 250
+const AUTO_ISOLATE_TEMPO = 1.04
 const RISKY_CODES = new Set(['RISKY_CUT', 'SPEECH_ENERGY_AT_CUT'])
 const FLAG_CODES = new Set(['RISKY_CUT', 'SPEECH_ENERGY_AT_CUT', 'SUBTITLE_COLLISION', 'Gap'])
 
@@ -322,7 +323,9 @@ export function TimelineDock(props: TimelineDockProps) {
   const change = (uid: number, update: (seg: EdlSegment) => EdlSegment) => {
     const next = patchItem(itemsRef.current, uid, update)
     const seg = next.find((item) => item.uid === uid)?.seg
-    commit(next, seg ? centerOf(seg) : lastCenter.current)
+    setLive(next)
+    setSource('edited')
+    scheduleAudition(seg ? centerOf(seg) : lastCenter.current)
   }
 
   const commitText = () => {
@@ -591,10 +594,15 @@ ${caption(seg)}`}
                   <button type="button" className="tl-btn" onClick={() => commit(dragClip(itemsRef.current, selectedItem.uid, 'move', -10, durationMs), centerOf(selectedSeg))}>−10ms</button>
                   <button type="button" className="tl-btn" onClick={() => commit(dragClip(itemsRef.current, selectedItem.uid, 'move', 10, durationMs), centerOf(selectedSeg))}>+10ms</button>
                 </span>
-                <label className="tl-group"><input type="checkbox" checked={selectedSeg.isolate_vocals ?? false} onChange={(event) => { const checked = event.currentTarget.checked; change(selectedItem.uid, (seg) => ({ ...seg, isolate_vocals: checked })) }} /> Isolate vocals</label>
+                <label
+                  className={`tl-group ${(selectedSeg.tempo_factor ?? 1) > AUTO_ISOLATE_TEMPO ? 'tl-speed inline warn' : ''}`}
+                  title="Voice isolation also runs automatically above 1.04x for donors with one audio track"
+                >
+                  <input type="checkbox" checked={selectedSeg.isolate_vocals ?? false} onChange={(event) => { const checked = event.currentTarget.checked; change(selectedItem.uid, (seg) => ({ ...seg, isolate_vocals: checked })) }} /> Isolate Voice
+                </label>
               </>
             ) : null}
-            <label className="tl-group" title="Level offset applied to the Japanese fallback bed of Gap segments">Ducking {(selectedSeg.ducking_db ?? DEFAULT_DUCKING_DB).toFixed(0)} dB
+            <label className="tl-group" title={selectedSeg.kind === 'Match' ? 'Japanese audio attenuation while isolated Russian voice is active' : 'Level offset for Japanese fallback audio'}>Ducking {(selectedSeg.ducking_db ?? DEFAULT_DUCKING_DB).toFixed(0)} dB
               <input type="range" min={-30} max={0} step={1} value={selectedSeg.ducking_db ?? DEFAULT_DUCKING_DB} onChange={(event) => { const value = event.currentTarget.valueAsNumber; change(selectedItem.uid, (seg) => ({ ...seg, ducking_db: value })) }} />
             </label>
             {selectedSeg.kind === 'Match' ? (
