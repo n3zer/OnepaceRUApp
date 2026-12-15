@@ -1,6 +1,6 @@
 {
   "identifier": "dashboard",
-  "description": "Allow the dashboard to subscribe to local pipeline events.",
-  "windows": ["main"],
+  "description": "Allow the dashboard and player windows to subscribe to local pipeline events.",
+  "windows": ["main", "player"],
   "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"]
 }

@@ -1,4 +1,16 @@
-import type { CutBoundaryView, EdlAdjustments, Episode, Job, QaView, Selection, Stage, Status } from './api'
+import type {
+  CutBoundaryView,
+  EdlAdjustments,
+  EdlSegment,
+  Episode,
+  Job,
+  PlayerTimelineData,
+  PreviewSliceView,
+  QaView,
+  Selection,
+  Stage,
+  Status,
+} from './api'
 
 const episodes: Episode[] = [
   ['wci-11', 'Whole Cake Island', 11, 'The Road to Totto Land'],
@@ -10,7 +22,11 @@ const episodes: Episode[] = [
   ['zou-07', 'Zou', 7, 'A Letter from Sanji'],
   ['dr-01', 'Dressrosa', 1, 'Arrival in Dressrosa'],
   ['dr-02', 'Dressrosa', 2, 'The Corrida Colosseum'],
-].map(([id, arc, number, title]) => ({ id: String(id), arc: String(arc), episode_number: Number(number), title: String(title) }))
+].map(([id, arc, number, title]) => ({
+  id: String(id), arc: String(arc), episode_number: Number(number), title: String(title),
+  arc_order: arc === 'Dressrosa' ? 31 : arc === 'Zou' ? 32 : 33,
+  earliest_original_episode_number: null,
+}))
 
 function example(episode_id: string, stage: Stage, progress_pct: number, status: Status, last_completed_stage: Stage | null, qa_score: number | null, studio = 'AniLibria'): Job {
   return {
@@ -64,6 +80,12 @@ export const preview = {
   },
   async pause(id: string) {
     change(id, (job) => ({ ...job, event: { ...job.event, status: 'Pending', queue_state: 'Paused' } }))
+  },
+  async deleteJob(id: string) {
+    jobs = jobs.filter((job) => job.event.job_id !== id)
+    cutShifts.delete(id)
+    manualOffsets.delete(id)
+    notify()
   },
   async retry(id: string) {
     change(id, (job) => {
@@ -141,6 +163,71 @@ export const preview = {
     }
     cutShifts.set(id, current)
     change(id, (job) => ({ ...job, qa_score: 95, event: { ...job.event, status: 'AutoApprove', queue_state: 'Finished' } }))
+    return preview.inspect(id)
+  },
+  async getTimelineData(id: string): Promise<PlayerTimelineData> {
+    const view = await preview.inspect(id)
+    const buckets = 360
+    const bucketMs = Math.max(50, Math.floor(view.duration_ms / buckets))
+    const wave = (seed: number) =>
+      Array.from({ length: buckets }, (_, i) => {
+        const v = Math.abs(Math.sin((i + 1) * seed) * 0.65 + Math.cos(i * 0.37) * 0.25)
+        return Math.round(Math.min(1, v) * 1000) / 1000
+      })
+    const segments: EdlSegment[] = view.spans.map((span, idx) =>
+      span.kind === 'match'
+        ? {
+            kind: 'Match',
+            dst_start_ms: span.start_ms,
+            dst_end_ms: span.end_ms,
+            donor_file: span.donor_file ?? 'donor.mkv',
+            src_start_ms: span.src_start_ms ?? span.start_ms,
+            src_end_ms: span.src_end_ms ?? span.end_ms,
+            confidence: span.confidence ?? 0.95,
+            avg_hamming: 1.5,
+            manual_offset_ms: span.manual_offset_ms,
+            tempo_factor: 1.0,
+            text: idx === 0 ? 'We are going to Fishman Island!' : 'Set sail for the deep sea!',
+            isolate_vocals: false,
+            ducking_db: -11.0,
+          }
+        : {
+            kind: 'Gap',
+            dst_start_ms: span.start_ms,
+            dst_end_ms: span.end_ms,
+            tempo_factor: 1.0,
+            text: null,
+            isolate_vocals: false,
+            ducking_db: -11.0,
+          },
+    )
+    return {
+      job_id: id,
+      duration_ms: view.duration_ms,
+      segments,
+      subtitles: [
+        { start_ms: 4_000, end_ms: 8_500, text: 'We are going to Fishman Island!' },
+        { start_ms: 644_000, end_ms: 648_000, text: 'Watch out for the Sea King!' },
+        { start_ms: 682_000, end_ms: 686_000, text: 'Set sail for the deep sea!' },
+      ],
+      markers: view.markers,
+      waveform: { bucket_ms: bucketMs, jp: wave(0.23), ru: wave(0.41) },
+    }
+  },
+  async previewEdlEdit(id: string, centerMs: number): Promise<PreviewSliceView> {
+    return {
+      job_id: id,
+      path: `jobs/${id}/preview_slice.m4a`,
+      center_ms: Math.max(0, Math.round(centerMs)),
+      window_ms: 8_000,
+    }
+  },
+  async applyEdlAndRebuild(id: string, _segments: EdlSegment[], approveAfter: boolean): Promise<QaView> {
+    change(id, (job) => ({
+      ...job,
+      qa_score: approveAfter ? 96 : 92,
+      event: { ...job.event, status: approveAfter ? 'AutoApprove' : 'NeedsReview', queue_state: 'Finished' },
+    }))
     return preview.inspect(id)
   },
   subscribe(refresh: () => void) {

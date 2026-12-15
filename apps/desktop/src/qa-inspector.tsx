@@ -25,6 +25,7 @@ export function QaInspector({
   onPlayFinal,
   onPlayQaReel,
   onDataChange,
+  onVisualExpandedChange,
   initialTab,
 }: {
   data: QaView
@@ -35,6 +36,7 @@ export function QaInspector({
   onPlayFinal: () => Promise<void>
   onPlayQaReel: () => Promise<void>
   onDataChange: (next: QaView) => void
+  onVisualExpandedChange?: (expanded: boolean) => void
   initialTab?: QaTab
 }) {
   const [tab, setTab] = useState<QaTab>(initialTab ?? 'findings')
@@ -46,6 +48,12 @@ export function QaInspector({
   const [sheetSrc, setSheetSrc] = useState<string | null>(null)
   const [loadingVisuals, setLoadingVisuals] = useState(false)
   const [expandedVisual, setExpandedVisual] = useState<{ title: string; src: string } | null>(null)
+
+  useEffect(() => {
+    if (!expandedVisual) return
+    onVisualExpandedChange?.(true)
+    return () => onVisualExpandedChange?.(false)
+  }, [expandedVisual, onVisualExpandedChange])
 
   useEffect(() => {
     if (initialTab) setTab(initialTab)
@@ -64,7 +72,7 @@ export function QaInspector({
   }, [data.job_id])
 
   useEffect(() => {
-    if (tab !== 'visuals') return
+    if (tab !== 'visuals' || data.rebuilding) return
     let cancelled = false
     const load = async () => {
       setLoadingVisuals(true)
@@ -86,7 +94,7 @@ export function QaInspector({
     }
     void load()
     return () => { cancelled = true }
-  }, [tab, data.job_id, data.artifacts.match_plot, data.artifacts.cuts_contact_sheet, data.report?.quality_score])
+  }, [tab, data.job_id, data.rebuilding, data.artifacts.match_plot, data.artifacts.cuts_contact_sheet, data.report?.quality_score])
 
   const activeMarker = data.markers.find((marker) => marker.id === activeMarkerId) ?? null
   const activeNudgeEntries = Object.entries(nudges)
@@ -145,7 +153,7 @@ export function QaInspector({
         className={`secondary-button ${activeMediaKind === 'qa_reel' ? 'active-target' : ''}`}
         disabled={!data.artifacts.qa_reel || busyRebuilding}
         onClick={() => void runMediaAction(onPlayQaReel)}
-        title={data.artifacts.qa_reel ? 'Play qa_reel.mp4 in libmpv' : 'qa_reel.mp4 is generated when risky cuts exist'}
+        title={data.artifacts.qa_reel ? 'Play the QA reel in libmpv' : 'A QA reel is available for risky cuts and gap transitions'}
       >
         <Film size={15} /> Play QA Reel
       </button>
@@ -183,7 +191,7 @@ export function QaInspector({
         <div className="highlighted-issue-head">
           <span className="risky-badge">{activeMarker.code.replaceAll('_', ' ')}</span>
           <code>{formatTimecodeMs(activeMarker.timestamp_ms)}</code>
-          <small>Seeked to {formatTimecodeMs(Math.max(0, activeMarker.timestamp_ms - 2_000))}</small>
+          <small>Review from {formatTimecodeMs(Math.max(0, activeMarker.timestamp_ms - 2_000))}</small>
         </div>
         <p>{activeMarker.message}</p>
         {(activeMarker.pre_rms_50ms != null || activeMarker.post_rms_50ms != null) && (
@@ -300,7 +308,7 @@ export function QaInspector({
         {data.cuts.length ? <ul className="cut-list">
           {data.cuts.map((cut) => {
             const delta = nudges[cut.cut_index] ?? 0
-            const displayMs = cut.raw_ms + delta
+            const committedMs = cut.refined_ms ?? cut.raw_ms
             const focused = focusedCutIndex === cut.cut_index || activeMarker?.cut_index === cut.cut_index
             return <li key={cut.cut_index} className={`cut-row ${cut.risky ? 'cut-risky' : ''} ${focused ? 'cut-focused' : ''}`}>
               <div className="cut-meta">
@@ -317,15 +325,16 @@ export function QaInspector({
                     stage: 'edl',
                     code: cut.risky ? 'RISKY_CUT' : 'CUT_BOUNDARY',
                     message: cut.risk_reason ?? `Cut #${cut.cut_index + 1} (${cut.outgoing_kind} → ${cut.incoming_kind})`,
-                    timestamp_ms: cut.refined_ms ?? cut.raw_ms,
+                    timestamp_ms: committedMs,
                     cut_index: cut.cut_index,
                     pre_rms_50ms: cut.pre_rms_50ms,
                     post_rms_50ms: cut.post_rms_50ms,
                   })}
                 >
-                  {formatTimecodeMs(displayMs)} · Seek -2s
+                  {formatTimecodeMs(committedMs)} · Seek -2s
                 </button>
               </div>
+              {delta !== 0 && <p className="cut-reason">After rebuild {formatTimecodeMs(committedMs + delta)}</p>}
               {cut.risk_reason && <p className="cut-reason">{cut.risk_reason}</p>}
               <div className="cut-slider-row">
                 <span className="bound-label">{cut.min_nudge_ms}ms</span>

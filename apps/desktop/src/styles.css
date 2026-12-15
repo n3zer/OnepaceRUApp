@@ -97,14 +97,14 @@ button:disabled { cursor: default; opacity: .42; }
 .job-search input::placeholder { color: #8797ad; opacity: 1; }
 .job-search svg { flex: none; }
 .table-scroll { position: relative; overflow-x: auto; }
-table { width: 100%; border-collapse: collapse; text-align: left; min-width: 746px; table-layout: fixed; }
+table { width: 100%; border-collapse: collapse; text-align: left; min-width: 820px; table-layout: fixed; }
 th { height: 34px; color: #9aabbd; background: #17202b; font-size: 10px; text-transform: uppercase; letter-spacing: .075em; font-weight: 850; white-space: nowrap; }
 th, td { padding: 0 13px; }
-th:nth-child(1) { width: 29%; }
+th:nth-child(1) { width: 21%; }
 th:nth-child(2) { width: 34%; }
 th:nth-child(3) { width: 14%; }
 th:nth-child(4) { width: 9%; }
-th:nth-child(5) { width: 14%; }
+th:nth-child(5) { width: 22%; }
 .actions-heading { text-align: right; }
 tbody tr { border-top: 1px solid #202b37; }
 tbody tr:hover { background: #15202b; }
@@ -152,6 +152,7 @@ td { height: 61px; }
 .row-actions { display: flex; justify-content: flex-end; align-items: center; gap: 3px; }
 .icon-button { display: inline-grid; place-items: center; flex: none; color: #a1b4c9; border-radius: 5px; height: 29px; width: 28px; }
 .icon-button:hover:enabled { color: #b6f3de; background: #25392f; }
+.delete-job-action:hover:enabled { color: #ffafbb; background: #412934; }
 .queue-footer { min-height: 36px; padding: 0 13px; border-top: 1px solid #25313e; color: #96a5b8; display: flex; justify-content: space-between; align-items: center; font-size: 11px; }
 .queue-footer > span { display: inline-flex; align-items: center; gap: 6px; }
 .queue-empty { min-height: 170px; display: grid; align-content: center; justify-items: center; gap: 8px; color: var(--secondary); }
@@ -178,6 +179,11 @@ td { height: 61px; }
 .episode-code { color: #9cb5c9; font-size: 10px; white-space: nowrap; font-weight: 800; }
 .dialog-footer { margin-top: 14px; display: flex; justify-content: space-between; align-items: center; gap: 9px; color: var(--secondary); font-size: 12px; }
 .dialog-error { margin: 9px 0 0; color: #ffadb9; overflow-wrap: anywhere; }
+.delete-job-copy { color: var(--secondary); font-size: 14px; }
+.delete-job-copy strong { color: var(--text); }
+.delete-job-footer { justify-content: flex-end; }
+.delete-job-button { display: inline-flex; align-items: center; gap: 7px; border: 1px solid #a05162; border-radius: 6px; padding: 8px 12px; color: #ffe2e7; background: #6e3444; font-weight: 750; }
+.delete-job-button:hover:enabled { background: #864155; }
 .dialog-empty { padding: 10px 0; color: var(--secondary); font-size: 13px; }
 .dialog-empty > p:first-child { margin-bottom: 12px; }
 .catalog-toolbar { display: flex; align-items: flex-end; flex-wrap: wrap; justify-content: space-between; gap: 12px; margin-bottom: 12px; }

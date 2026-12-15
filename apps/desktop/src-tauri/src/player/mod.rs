@@ -1,14 +1,16 @@
+mod fallback;
 mod mpv;
 mod surface;
 
 use std::{
+    fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
 };
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
-use tauri::{Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
+use tauri::{Emitter, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 
 use crate::{BridgeResult, bridge};
 use mpv::{Mpv, Update};
@@ -22,6 +24,7 @@ const MAX_SPEED: f64 = 3.0;
 pub(super) enum MediaKind {
     FinalMkv,
     QaReel,
+    PreviewSlice,
 }
 
 #[derive(Clone, Copy)]
@@ -38,6 +41,21 @@ pub(super) struct Player {
     lifecycle: Arc<tokio::sync::Mutex<()>>,
 }
 
+#[derive(Default, Deserialize, Serialize)]
+struct PlayerSettings {
+    #[serde(default)]
+    libmpv_path: Option<PathBuf>,
+}
+
+#[derive(Clone, Serialize)]
+pub(super) struct PlayerBackendStatus {
+    pub backend: &'static str,
+    pub libmpv_loaded: bool,
+    pub libmpv_path: Option<PathBuf>,
+    pub configured_libmpv_path: Option<PathBuf>,
+    pub diagnostic: Option<String>,
+}
+
 #[derive(Default)]
 struct Inner {
     job_id: Option<String>,
@@ -49,9 +67,16 @@ struct Inner {
     media: Option<(PathBuf, String)>,
     surface: Option<surface::Surface>,
     session: Option<Session>,
+    settings_path: Option<PathBuf>,
+    cache_dir: Option<PathBuf>,
+    configured_libmpv_path: Option<PathBuf>,
+    backend_status: Option<PlayerBackendStatus>,
 }
 
-pub(super) struct MarkerSeek { pub seconds: f64, pub id: Option<String> }
+pub(super) struct MarkerSeek {
+    pub seconds: f64,
+    pub id: Option<String>,
+}
 
 #[derive(Clone, Copy, Deserialize)]
 pub(super) struct Viewport {
@@ -59,6 +84,7 @@ pub(super) struct Viewport {
     y: i32,
     width: i32,
     height: i32,
+    hidden: bool,
 }
 
 impl Viewport {
@@ -75,6 +101,18 @@ impl Viewport {
 }
 
 impl Player {
+    pub fn configure(&self, settings_path: PathBuf, cache_dir: PathBuf) {
+        let configured = fs::read(&settings_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<PlayerSettings>(&bytes).ok())
+            .and_then(|settings| settings.libmpv_path);
+        if let Ok(mut data) = self.lock() {
+            data.settings_path = Some(settings_path);
+            data.cache_dir = Some(cache_dir);
+            data.configured_libmpv_path = configured;
+        }
+    }
+
     fn lock(&self) -> Result<MutexGuard<'_, Inner>> {
         self.data
             .lock()
@@ -133,6 +171,10 @@ impl Player {
             player.media = Some((path, title));
         }
         if let Some(window) = existing {
+            let fallback_active = self.lock().is_ok_and(|data| data.session.is_none());
+            if fallback_active {
+                let _ = app.emit_to(LABEL, "player-media-changed", ());
+            }
             window.unminimize()?;
             window.set_focus()?;
             return Ok(());
@@ -151,10 +193,10 @@ impl Player {
                 let owner = owner.clone();
                 tauri::async_runtime::spawn(async move {
                     let _operation = player.lifecycle.lock().await;
-                    let session = player
-                        .lock()
-                        .ok()
-                        .and_then(|mut data| std::mem::take(&mut *data).session);
+                    let session = player.lock().ok().and_then(|mut data| {
+                        data.surface = None;
+                        data.session.take()
+                    });
                     // mpv can send window messages while tearing down. Leave the
                     // Tauri UI thread free and keep the parent alive until it exits.
                     let _ = tauri::async_runtime::spawn_blocking(move || drop(session)).await;
@@ -214,36 +256,215 @@ impl Player {
             return Ok(true);
         }
         player.pending_seek = restore.map(|item| item.position);
-        Ok(false)
+        Ok(was_rebuilding)
     }
 
-    async fn attach(&self, window: &WebviewWindow, rect: Viewport) -> Result<()> {
+    async fn attach(&self, window: &WebviewWindow, rect: Viewport) -> Result<PlayerBackendStatus> {
         require_player(window)?;
         rect.validate()?;
         let _operation = self.lifecycle.lock().await;
-        let (existing, (path, title), pending_seek, rebuilding) = {
+        let (existing, (path, title), pending_seek, rebuilding, configured, has_session) = {
             let data = self.lock()?;
             let path = data.media.clone().context("No playback file selected")?;
-            (data.surface, path, data.pending_seek, data.rebuilding)
+            (
+                data.surface,
+                path,
+                data.pending_seek,
+                data.rebuilding,
+                data.configured_libmpv_path.clone(),
+                data.session.is_some(),
+            )
         };
+        if !has_session {
+            if let Err(probe_err) = mpv::probe_library(configured.as_deref()) {
+                let mut data = self.lock()?;
+                if let Some(old_surface) = data.surface.take() {
+                    surface::destroy(window, old_surface);
+                }
+                let status = PlayerBackendStatus {
+                    backend: "webview2_fallback",
+                    libmpv_loaded: false,
+                    libmpv_path: None,
+                    configured_libmpv_path: configured,
+                    diagnostic: Some(format!("{probe_err:#}")),
+                };
+                data.backend_status = Some(status.clone());
+                return Ok(status);
+            }
+        }
         let surface = surface::position(window, existing, rect).await?;
         let mut data = self.lock()?;
         data.surface = Some(surface);
         if data.session.is_none() {
-            let mut session = Session::new(surface.id())?;
-            if !rebuilding {
-                let restore = pending_seek.map(|position| ReloadRestore {
-                    position,
-                    audio_mode: None,
-                    paused: None,
-                    speed: None,
-                });
-                session.load(&path, &title, restore)?;
-                data.pending_seek = None;
+            match Session::new(surface.id(), configured.as_deref()) {
+                Ok((mut session, resolved_path)) => {
+                    if !rebuilding {
+                        let restore = pending_seek.map(|position| ReloadRestore {
+                            position,
+                            audio_mode: None,
+                            paused: None,
+                            speed: None,
+                        });
+                        session.load(&path, &title, restore)?;
+                        data.pending_seek = None;
+                    }
+                    data.session = Some(session);
+                    let status = PlayerBackendStatus {
+                        backend: "libmpv",
+                        libmpv_loaded: true,
+                        libmpv_path: Some(resolved_path),
+                        configured_libmpv_path: configured,
+                        diagnostic: None,
+                    };
+                    data.backend_status = Some(status.clone());
+                    return Ok(status);
+                }
+                Err(error) => {
+                    if let Some(old_surface) = data.surface.take() {
+                        surface::destroy(window, old_surface);
+                    }
+                    let status = PlayerBackendStatus {
+                        backend: "webview2_fallback",
+                        libmpv_loaded: false,
+                        libmpv_path: None,
+                        configured_libmpv_path: configured,
+                        diagnostic: Some(format!("{error:#}")),
+                    };
+                    data.backend_status = Some(status.clone());
+                    return Ok(status);
+                }
             }
-            data.session = Some(session);
         }
-        Ok(())
+        Ok(data.backend_status.clone().unwrap_or(PlayerBackendStatus {
+            backend: "libmpv",
+            libmpv_loaded: true,
+            libmpv_path: None,
+            configured_libmpv_path: configured,
+            diagnostic: None,
+        }))
+    }
+
+    fn backend_status(&self) -> Result<PlayerBackendStatus> {
+        let configured = {
+            let data = self.lock()?;
+            if let Some(status) = &data.backend_status {
+                return Ok(status.clone());
+            }
+            data.configured_libmpv_path.clone()
+        };
+        let status = match mpv::probe_library(configured.as_deref()) {
+            Ok(resolved_path) => PlayerBackendStatus {
+                backend: "libmpv",
+                libmpv_loaded: true,
+                libmpv_path: Some(resolved_path),
+                configured_libmpv_path: configured,
+                diagnostic: None,
+            },
+            Err(error) => PlayerBackendStatus {
+                backend: "webview2_fallback",
+                libmpv_loaded: false,
+                libmpv_path: None,
+                configured_libmpv_path: configured,
+                diagnostic: Some(format!("{error:#}")),
+            },
+        };
+        if let Ok(mut data) = self.lock() {
+            data.backend_status = Some(status.clone());
+        }
+        Ok(status)
+    }
+
+    async fn set_libmpv_path(
+        &self,
+        window: &WebviewWindow,
+        raw_path: Option<String>,
+    ) -> Result<PlayerBackendStatus> {
+        let _operation = self.lifecycle.lock().await;
+        let normalized = raw_path
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from);
+        let status = if let Some(ref candidate) = normalized {
+            let resolved = mpv::probe_library(Some(candidate))?;
+            PlayerBackendStatus {
+                backend: "libmpv",
+                libmpv_loaded: true,
+                libmpv_path: Some(resolved),
+                configured_libmpv_path: normalized.clone(),
+                diagnostic: None,
+            }
+        } else {
+            match mpv::probe_library(None) {
+                Ok(resolved) => PlayerBackendStatus {
+                    backend: "libmpv",
+                    libmpv_loaded: true,
+                    libmpv_path: Some(resolved),
+                    configured_libmpv_path: None,
+                    diagnostic: None,
+                },
+                Err(error) => PlayerBackendStatus {
+                    backend: "webview2_fallback",
+                    libmpv_loaded: false,
+                    libmpv_path: None,
+                    configured_libmpv_path: None,
+                    diagnostic: Some(format!("{error:#}")),
+                },
+            }
+        };
+
+        let (settings_path, old_session, old_surface) = {
+            let mut data = self.lock()?;
+            data.configured_libmpv_path = normalized.clone();
+            data.backend_status = Some(status.clone());
+            let old_session = data.session.take();
+            let old_surface = data.surface.take();
+            (data.settings_path.clone(), old_session, old_surface)
+        };
+        if let Some(surf) = old_surface {
+            surface::destroy(window, surf);
+        }
+        let _ = tauri::async_runtime::spawn_blocking(move || drop(old_session)).await;
+        if let Some(path) = settings_path {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let payload = PlayerSettings {
+                libmpv_path: normalized,
+            };
+            fs::write(&path, serde_json::to_vec_pretty(&payload)?)?;
+        }
+        Ok(status)
+    }
+
+    async fn prepare_fallback(
+        &self,
+        audio_mode: Option<AudioMode>,
+    ) -> Result<fallback::FallbackMedia> {
+        let (job_id, media_kind, (path, title), pending_seek, cache_dir) = {
+            let mut data = self.lock()?;
+            let media = data.media.clone().context("No playback file selected")?;
+            let cache = data
+                .cache_dir
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("cache"));
+            (
+                data.job_id.clone(),
+                data.media_kind,
+                media,
+                data.pending_seek.take(),
+                cache,
+            )
+        };
+        fallback::prepare(
+            &path,
+            &title,
+            job_id,
+            media_kind,
+            &cache_dir,
+            audio_mode,
+            pending_seek,
+        )
+        .await
     }
 
     fn state_snapshot(&self, window: &WebviewWindow) -> Result<PlaybackState> {
@@ -289,8 +510,41 @@ pub(super) async fn player_attach(
     window: WebviewWindow,
     player: State<'_, Player>,
     rect: Viewport,
-) -> BridgeResult<()> {
+) -> BridgeResult<PlayerBackendStatus> {
     bridge(player.attach(&window, rect).await)
+}
+
+#[tauri::command]
+pub(super) fn get_player_backend_status(
+    player: State<'_, Player>,
+) -> BridgeResult<PlayerBackendStatus> {
+    bridge(player.backend_status())
+}
+
+#[tauri::command]
+pub(super) async fn set_libmpv_path(
+    window: WebviewWindow,
+    player: State<'_, Player>,
+    path: Option<String>,
+) -> BridgeResult<PlayerBackendStatus> {
+    bridge(player.set_libmpv_path(&window, path).await)
+}
+
+#[tauri::command]
+pub(super) async fn browse_libmpv_path(window: WebviewWindow) -> BridgeResult<Option<String>> {
+    bridge(tokio::task::spawn_blocking(move || browse_dll_file(&window)).await.unwrap_or_else(|error| Err(anyhow::anyhow!("File picker task failed: {error}"))))
+}
+
+#[tauri::command]
+pub(super) async fn player_prepare_fallback(
+    window: WebviewWindow,
+    player: State<'_, Player>,
+    audio_mode: Option<AudioMode>,
+) -> BridgeResult<fallback::FallbackMedia> {
+    bridge((|| async {
+        require_player(&window)?;
+        player.prepare_fallback(audio_mode).await
+    })().await)
 }
 
 #[tauri::command]
@@ -348,7 +602,7 @@ struct Subtitle {
 }
 
 #[derive(Clone, Serialize)]
-struct Chapter {
+pub(crate) struct Chapter {
     index: usize,
     title: String,
     seconds: f64,
@@ -400,19 +654,23 @@ struct Session {
 }
 
 impl Session {
-    fn new(wid: Option<u32>) -> Result<Self> {
-        Ok(Self {
-            mpv: Mpv::new(wid)?,
-            embedded: wid.is_some(),
-            title: String::new(),
-            loaded: false,
-            error: None,
-            audio: AudioTracks::default(),
-            stereo_ab: false,
-            subtitles: Vec::new(),
-            chapters: Vec::new(),
-            pending_restore: None,
-        })
+    fn new(wid: Option<u32>, configured_libmpv: Option<&Path>) -> Result<(Self, PathBuf)> {
+        let (mpv, resolved_path) = Mpv::new(wid, configured_libmpv)?;
+        Ok((
+            Self {
+                mpv,
+                embedded: wid.is_some(),
+                title: String::new(),
+                loaded: false,
+                error: None,
+                audio: AudioTracks::default(),
+                stereo_ab: false,
+                subtitles: Vec::new(),
+                chapters: Vec::new(),
+                pending_restore: None,
+            },
+            resolved_path,
+        ))
     }
 
     fn snapshot_restore(&self) -> ReloadRestore {
@@ -778,4 +1036,51 @@ fn stereo_graph(jp: i64, ru: i64) -> String {
     format!(
         "[aid{jp}]aformat=channel_layouts=mono[jp];[aid{ru}]aformat=channel_layouts=mono[ru];[jp][ru]join=inputs=2:channel_layout=stereo:map=0.0-FL|1.0-FR[ao]"
     )
+}
+
+#[cfg(windows)]
+fn browse_dll_file(window: &WebviewWindow) -> Result<Option<String>> {
+    use windows_sys::Win32::UI::Controls::Dialogs::{
+        GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+
+    let hwnd = window
+        .hwnd()
+        .context("Could not inspect window handle")?
+        .0;
+    let filter: Vec<u16> = "libmpv DLL (*.dll)\0*.dll\0All Files (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let title: Vec<u16> = "Select libmpv-2.dll\0".encode_utf16().collect();
+    let mut file_buf = vec![0u16; 1024];
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: hwnd,
+        lpstrFilter: filter.as_ptr(),
+        nFilterIndex: 1,
+        lpstrFile: file_buf.as_mut_ptr(),
+        nMaxFile: file_buf.len() as u32,
+        lpstrTitle: title.as_ptr(),
+        Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        ..unsafe { std::mem::zeroed() }
+    };
+    let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+    if ok == 0 {
+        return Ok(None);
+    }
+    let end = file_buf
+        .iter()
+        .position(|&ch| ch == 0)
+        .unwrap_or(file_buf.len());
+    let selected = String::from_utf16_lossy(&file_buf[..end]);
+    if selected.trim().is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(selected))
+    }
+}
+
+#[cfg(not(windows))]
+fn browse_dll_file(_window: &WebviewWindow) -> Result<Option<String>> {
+    Ok(None)
 }

@@ -3,7 +3,7 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     sync::Mutex,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail};
@@ -36,6 +36,11 @@ use serde::{Deserialize, de::DeserializeOwned};
 use storage::Repository;
 use tokio::sync::OnceCell;
 use url::Url;
+
+use crate::{
+    job_logs::{JobLog, LogLevel, LogSource, STAGE_LOG},
+    log_tools::MediaTools,
+};
 
 const WATCHDOG: Duration = Duration::from_secs(600);
 const DEFAULT_CATALOG_URL: &str =
@@ -238,6 +243,7 @@ impl LocalRunner {
         dir: &Path,
         manifest: &mut Manifest,
         progress: &StageProgress,
+        tools: &MediaTools,
     ) -> Result<()> {
         let cache = self.cache().await?;
         let job_sources = cache.job_sources(&job.event.job_id).await?;
@@ -249,6 +255,7 @@ impl LocalRunner {
 
         let one_pace_path = job_sources.path().join("one_pace.mkv");
         if !nonempty_regular_file(&one_pace_path) {
+            tracing::info!("Looking up One Pace releases");
             let archive = match std::env::var("ONEPACE_ARCHIVE_URL") {
                 Ok(url) => OnePaceArchive::with_source(url)?,
                 Err(_) => OnePaceArchive::new()?,
@@ -256,8 +263,10 @@ impl LocalRunner {
             let releases = archive.releases(&job.episode_id).await?;
             let downloader = TorrentDownloader::new(WATCHDOG);
             let mut last_saved = Some(0.0);
+            let mut transfer_log = TransferLog::new("One Pace");
             downloader
                 .download_preferred(&releases, &one_pace_path, |_release, dl| {
+                    transfer_log.report(&dl);
                     report_step_progress(
                         0,
                         total_steps,
@@ -283,6 +292,7 @@ impl LocalRunner {
         let defaults = DonorDownloadOptions::default();
         let watchdog_secs = WATCHDOG.as_secs();
         let donor_downloader = DonorDownloader::new(DonorDownloadOptions {
+            ffmpeg: tools.path("ffmpeg"),
             stall_timeout_secs: defaults.stall_timeout_secs.min(watchdog_secs),
             remux_stall_timeout_secs: defaults.remux_stall_timeout_secs.min(watchdog_secs),
             ..defaults
@@ -290,6 +300,7 @@ impl LocalRunner {
 
         let mut donor_leases = Vec::with_capacity(episode_numbers.len());
         for (index, &episode_number) in episode_numbers.iter().enumerate() {
+            tracing::info!(episode_number, studio = %job.studio, "Resolving donor media");
             let step = 1 + index;
             let candidates = self
                 .donor_releases(dir, episode_number, &job.studio)
@@ -304,8 +315,10 @@ impl LocalRunner {
             let mut acquired = None;
             let mut last_error = None;
             for candidate in &candidates {
+                let mut transfer_log = TransferLog::new(format!("Donor episode {episode_number}"));
                 match cache
                     .download_donor(&donor_downloader, candidate, |dl| {
+                        transfer_log.report(&dl);
                         report_step_progress(
                             step,
                             total_steps,
@@ -324,7 +337,10 @@ impl LocalRunner {
                         acquired = Some(lease);
                         break;
                     }
-                    Err(error) => last_error = Some(error),
+                    Err(error) => {
+                        tracing::warn!(%error, "Donor release attempt failed");
+                        last_error = Some(error);
+                    }
                 }
             }
             let lease = match acquired {
@@ -375,7 +391,12 @@ impl LocalRunner {
         Ok(())
     }
 
-    async fn process(&self, job: &QueuedJob, progress: &StageProgress) -> Result<StageOutcome> {
+    async fn process(
+        &self,
+        job: &QueuedJob,
+        progress: &StageProgress,
+        tools: &MediaTools,
+    ) -> Result<StageOutcome> {
         let dir = super::job_dir(job)?;
         fs::create_dir_all(dir)?;
         let now = chrono::Utc::now();
@@ -417,6 +438,7 @@ impl LocalRunner {
 
         if stage == Stage::Download {
             if local_source.is_some() {
+                tracing::info!("Checking configured local media");
                 for key in ["one_pace", "donor"] {
                     let path = manifest
                         .source_paths
@@ -431,7 +453,7 @@ impl LocalRunner {
                 progress.report(100.0);
                 write_download_checkpoint(dir, &job.manifest_path, &mut manifest, job, 100.0)?;
             } else {
-                self.download_via_fetcher(job, dir, &mut manifest, progress)
+                self.download_via_fetcher(job, dir, &mut manifest, progress, tools)
                     .await?;
             }
             return Ok(StageOutcome::Advance(Vec::new()));
@@ -468,9 +490,13 @@ impl LocalRunner {
         let outcome = match stage {
             Stage::Download => unreachable!("handled above"),
             Stage::Ingest => {
+                tracing::info!("Probing media and identifying donor audio tracks");
                 let mut options = matcher::IngestOptions::new(reference, donor, dir.to_owned());
+                options.ffmpeg = tools.path("ffmpeg");
+                options.ffprobe = tools.path("ffprobe");
                 options.watchdog = WATCHDOG;
                 options.reference_audio_stream = reference_override;
+                options.donor_ru_stream = russian_override;
                 let report = matcher::ingest(&options).await?;
                 manifest
                     .artifacts
@@ -479,13 +505,12 @@ impl LocalRunner {
                     JobStatus::Failed => {
                         StageOutcome::Finish(FinalVerdict::Failed, report.qa.issues)
                     }
-                    JobStatus::WaitUserTrack if russian_override.is_none() => {
-                        StageOutcome::WaitUserTrack(report.qa.issues)
-                    }
+                    JobStatus::WaitUserTrack => StageOutcome::WaitUserTrack(report.qa.issues),
                     _ => StageOutcome::Advance(report.qa.issues),
                 }
             }
             Stage::Match => {
+                tracing::info!("Extracting fingerprints and matching frames");
                 let donors = manifest
                     .metadata
                     .get("donors")
@@ -493,7 +518,10 @@ impl LocalRunner {
                     .filter(|paths| !paths.is_empty())
                     .unwrap_or_else(|| vec![donor]);
                 let output = matcher::matching::match_media(
-                    &FingerprintExtractor::default(),
+                    &FingerprintExtractor {
+                        ffmpeg: tools.path("ffmpeg"),
+                        ..Default::default()
+                    },
                     &reference,
                     &donors,
                     dir,
@@ -504,7 +532,7 @@ impl LocalRunner {
                 manifest
                     .artifacts
                     .insert("matcher_qa".into(), dir.join(MATCHER_QA_FILE));
-                write_edl_visuals(&output.edl, &reference, dir, &mut manifest).await;
+                write_edl_visuals(&output.edl, &reference, dir, &mut manifest, tools).await;
                 if output.qa.verdict == QaVerdict::Fail {
                     StageOutcome::Finish(FinalVerdict::Failed, output.qa.issues)
                 } else {
@@ -512,11 +540,14 @@ impl LocalRunner {
                 }
             }
             Stage::Calibrate | Stage::BuildAudio => {
-                let document: super::EditableEdl = read_json(&raw_edl)?.context("The matcher EDL is unavailable")?;
+                let document: super::EditableEdl =
+                    read_json(&raw_edl)?.context("The matcher EDL is unavailable")?;
                 let edl = document.edl;
                 let ingest: IngestReport = read_json(&dir.join(INGEST_QA_FILE))?
                     .context("The ingest report is unavailable")?;
                 let mut media = CalibrationOptions {
+                    ffmpeg: tools.path("ffmpeg"),
+                    ffprobe: tools.path("ffprobe"),
                     watchdog: WATCHDOG,
                     reference_japanese_stream: reference_override
                         .or(ingest.audio.reference_japanese_stream),
@@ -536,20 +567,28 @@ impl LocalRunner {
                     }
                 }
                 if stage == Stage::Calibrate {
+                    tracing::info!("Measuring donor audio offset and drift");
                     let report = audio_engine::calibrate(&edl, &reference, dir, &media).await?;
                     manifest
                         .artifacts
                         .insert("offset_qa".into(), dir.join(OFFSET_QA_FILE));
                     StageOutcome::Advance(report.qa.issues)
                 } else {
+                    tracing::info!("Refining audio cut boundaries");
                     let offset: Option<AudioOffsetReport> = read_json(&dir.join(OFFSET_QA_FILE))?;
                     let refined = dir.join(SAFE_CUT_EDL_FILE);
-                    let (edl, safe_cuts) = audio_engine::safe_cut::refine_cuts_with_fixed_boundaries(
-                        &edl, &reference, &media, &document.fixed_cut_indices,
-                    ).await?;
+                    let (edl, safe_cuts) =
+                        audio_engine::safe_cut::refine_cuts_with_fixed_boundaries(
+                            &edl,
+                            &reference,
+                            &media,
+                            &document.fixed_cut_indices,
+                        )
+                        .await?;
                     super::write_json_atomic(dir, &refined, &edl)?;
                     super::write_json_atomic(dir, &dir.join(SAFE_CUT_QA_FILE), &safe_cuts)?;
                     progress.report(25.0);
+                    tracing::info!("Assembling audio and muxing exports");
                     let output = audio_engine::assembly::assemble(
                         &edl,
                         &reference,
@@ -561,7 +600,7 @@ impl LocalRunner {
                         },
                     )
                     .await?;
-                    write_edl_visuals(&edl, &reference, dir, &mut manifest).await;
+                    write_edl_visuals(&edl, &reference, dir, &mut manifest, tools).await;
                     manifest.artifacts.extend([
                         ("build_audio_edl".into(), refined),
                         ("safe_cut_qa".into(), dir.join(SAFE_CUT_QA_FILE)),
@@ -572,6 +611,7 @@ impl LocalRunner {
                 }
             }
             Stage::Audit => {
+                tracing::info!("Checking media integrity and audio quality");
                 let edl: Edl = read_json(&dir.join(SAFE_CUT_EDL_FILE))?
                     .context("The refined EDL is unavailable")?;
                 let safe_cuts = read_json(&dir.join(SAFE_CUT_QA_FILE))?;
@@ -580,7 +620,11 @@ impl LocalRunner {
                     &edl,
                     safe_cuts.as_ref(),
                     dir,
-                    &AuditOptions::default(),
+                    &AuditOptions {
+                        ffmpeg: tools.path("ffmpeg"),
+                        ffprobe: tools.path("ffprobe"),
+                        ..Default::default()
+                    },
                 )
                 .await?;
                 manifest
@@ -589,21 +633,45 @@ impl LocalRunner {
                 manifest.artifacts.remove("qa_reel");
                 let mut issues: Vec<_> = report.issues().cloned().collect();
                 match super::qa_reel::generate(dir, &report).await {
-                    Ok(Some(reel)) => { manifest.artifacts.insert("qa_reel".into(), reel); }
+                    Ok(Some(reel)) => {
+                        manifest.artifacts.insert("qa_reel".into(), reel);
+                    }
                     Ok(None) => {}
                     Err(error) => {
                         let _ = tokio::fs::remove_file(dir.join(super::qa_reel::FILE)).await;
                         if dir.join(QA_REEL_FILE).is_file() {
-                            manifest.artifacts.insert("qa_reel".into(), dir.join(QA_REEL_FILE));
+                            manifest
+                                .artifacts
+                                .insert("qa_reel".into(), dir.join(QA_REEL_FILE));
                         }
-                        issues.push(QaIssue { code: "QA_REEL_VIDEO_UNAVAILABLE".into(), message: format!("{error:#}"), timestamp_ms: None });
+                        issues.push(QaIssue {
+                            code: "QA_REEL_VIDEO_UNAVAILABLE".into(),
+                            message: format!("{error:#}"),
+                            timestamp_ms: None,
+                        });
                     }
                 }
+                let approve_after = manifest
+                    .metadata
+                    .remove("approve_after_rebuild")
+                    .and_then(|value| value.as_bool())
+                    .unwrap_or(false);
                 let verdict = match report.verdict {
                     JobStatus::AutoApprove => FinalVerdict::AutoApprove,
+                    JobStatus::NeedsReview if approve_after => {
+                        manifest
+                            .metadata
+                            .insert("approved".into(), serde_json::Value::Bool(true));
+                        FinalVerdict::AutoApprove
+                    }
                     JobStatus::NeedsReview => FinalVerdict::NeedsReview,
                     _ => FinalVerdict::Failed,
                 };
+                if matches!(verdict, FinalVerdict::AutoApprove) && approve_after {
+                    manifest
+                        .metadata
+                        .insert("approved".into(), serde_json::Value::Bool(true));
+                }
                 StageOutcome::Finish(verdict, issues)
             }
             Stage::Upload => bail!("Telegram upload is unavailable in the desktop local worker"),
@@ -624,13 +692,33 @@ impl StageRunner for LocalRunner {
         progress: StageProgress,
     ) -> Result<StageOutcome, StageError> {
         let job_id = job.event.job_id.clone();
-        let result = match self.process(&job, &progress).await {
-            Ok(outcome) => {
-                progress.report(100.0);
-                Ok(outcome)
+        let log = JobLog::new(&job);
+        let result = STAGE_LOG.scope(log.clone(), async {
+            tracing::info!(episode = %job.episode_id, "Stage started");
+            let tools = MediaTools::for_stage(&log);
+            match self.process(&job, &progress, &tools).await {
+                Ok(outcome) => {
+                    let issues = match &outcome {
+                        StageOutcome::Advance(issues) | StageOutcome::WaitUserTrack(issues)
+                        | StageOutcome::Finish(_, issues) => issues,
+                    };
+                    for issue in issues {
+                        tracing::warn!(code = %issue.code, time_ms = ?issue.timestamp_ms, "{}", issue.message);
+                    }
+                    match &outcome {
+                        StageOutcome::WaitUserTrack(_) => tracing::warn!("Waiting for audio track selection"),
+                        StageOutcome::Finish(FinalVerdict::Failed, _) => tracing::error!("Stage failed validation"),
+                        _ => tracing::info!("Stage completed"),
+                    }
+                    progress.report(100.0);
+                    Ok(outcome)
+                }
+                Err(error) => {
+                    tracing::error!(error = %format_args!("{error:#}"), "Stage failed");
+                    Err(error.into())
+                }
             }
-            Err(error) => Err(error.into()),
-        };
+        }).await;
         if matches!(&result, Ok(StageOutcome::Finish(_, _)) | Err(_)) {
             self.release_leases(&job_id);
         }
@@ -638,15 +726,29 @@ impl StageRunner for LocalRunner {
     }
 }
 
-async fn write_edl_visuals(edl: &Edl, reference: &Path, dir: &Path, manifest: &mut Manifest) {
+async fn write_edl_visuals(
+    edl: &Edl,
+    reference: &Path,
+    dir: &Path,
+    manifest: &mut Manifest,
+    tools: &MediaTools,
+) {
     if generate_match_plot(edl, dir).is_ok() {
         manifest
             .artifacts
             .insert("match_plot".into(), dir.join(MATCH_PLOT_FILE));
     }
-    if generate_cuts_contact_sheet(edl, reference, dir, &ContactSheetOptions::default())
-        .await
-        .is_ok()
+    if generate_cuts_contact_sheet(
+        edl,
+        reference,
+        dir,
+        &ContactSheetOptions {
+            ffmpeg: tools.path("ffmpeg"),
+            ..Default::default()
+        },
+    )
+    .await
+    .is_ok()
     {
         manifest.artifacts.insert(
             "cuts_contact_sheet".into(),
@@ -706,6 +808,45 @@ fn report_step_progress(
         && write_download_checkpoint(dir, manifest_path, manifest, job, pct).is_ok()
     {
         *last_saved = Some(pct);
+    }
+}
+
+struct TransferLog {
+    name: String,
+    last_report: Option<Instant>,
+}
+
+impl TransferLog {
+    fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            last_report: None,
+        }
+    }
+
+    fn report(&mut self, progress: &DownloadProgress) {
+        if self
+            .last_report
+            .is_some_and(|last| last.elapsed() < Duration::from_secs(1))
+            && progress.total_bytes != Some(progress.downloaded_bytes)
+        {
+            return;
+        }
+        self.last_report = Some(Instant::now());
+        let _ = STAGE_LOG.try_with(|log| {
+            let total = progress
+                .total_bytes
+                .map(|bytes| format!(" / {bytes}"))
+                .unwrap_or_default();
+            log.write(
+                LogLevel::Info,
+                LogSource::Download,
+                &format!(
+                    "{}: {}{total} bytes transferred",
+                    self.name, progress.downloaded_bytes
+                ),
+            );
+        });
     }
 }
 

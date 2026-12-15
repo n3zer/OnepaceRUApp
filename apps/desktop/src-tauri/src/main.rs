@@ -1,8 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod job_logs;
+mod log_tools;
 mod player;
 mod qa_reel;
 mod runner;
+mod timeline;
 
 use std::{
     collections::BTreeSet,
@@ -15,10 +18,12 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use audio_engine::{
     OFFSET_QA_FILE,
-    assembly::{FINAL_MKV_FILE, TELEGRAM_MP4_FILE},
+    assembly::{FINAL_MKV_FILE, TELEGRAM_MP4_FILE, latest_preview_slice, render_edl_preview_slice},
     safe_cut::{CutAssessment, RiskReason, SAFE_CUT_EDL_FILE, SAFE_CUT_QA_FILE, SafeCutReport},
 };
-use core_types::{AudioOffsetReport, Edl, EdlSegment, EdlSegmentKind, JobStatus, Manifest};
+use core_types::{
+    AudioOffsetReport, Edl, EdlSegment, EdlSegmentKind, EpisodeCatalogEntry, JobStatus, Manifest,
+};
 use fetcher::{EpisodeRegistry, RegistryError};
 use matcher::{INGEST_QA_FILE, IngestReport, matching::EDL_FILE};
 use pipeline::{
@@ -31,10 +36,6 @@ use qa_auditor::{
     generate_cuts_contact_sheet, generate_match_plot,
 };
 use serde::{Deserialize, Serialize};
-use sqlx::{
-    SqlitePool,
-    sqlite::{SqliteConnectOptions, SqlitePoolOptions},
-};
 use storage::{Repository, StoredQaIssue};
 use tauri::{Emitter, Manager, State};
 use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast::error::RecvError};
@@ -45,7 +46,6 @@ const DEFAULT_CATALOG_URL: &str =
 struct Dashboard {
     root: PathBuf,
     repository: Repository,
-    catalog: SqlitePool,
     catalog_sync: Arc<AsyncMutex<()>>,
     qa_edit: AsyncMutex<()>,
     pipeline: PipelineManager,
@@ -58,29 +58,18 @@ fn bridge<T>(result: Result<T>) -> BridgeResult<T> {
     result.map_err(|error| format!("{error:#}"))
 }
 
-#[derive(Clone, Serialize, sqlx::FromRow)]
-struct CatalogEpisode {
-    id: String,
-    arc: String,
-    episode_number: i64,
-    title: String,
-}
-
-async fn query_catalog(pool: &SqlitePool) -> Result<Vec<CatalogEpisode>> {
-    sqlx::query_as(
-        "SELECT id, arc, episode_number, title FROM episodes ORDER BY arc COLLATE NOCASE, episode_number, id",
-    )
-    .fetch_all(pool)
-    .await
-    .context("Could not read the episode catalog")
+async fn query_catalog(repository: &Repository) -> Result<Vec<EpisodeCatalogEntry>> {
+    repository
+        .list_episodes_with_progress()
+        .await
+        .context("Could not read the episode catalog")
 }
 
 async fn perform_catalog_sync(
     root: &Path,
     repository: &Repository,
-    catalog_pool: &SqlitePool,
     lock: &AsyncMutex<()>,
-) -> Result<Vec<CatalogEpisode>> {
+) -> Result<Vec<EpisodeCatalogEntry>> {
     let _guard = lock.lock().await;
     let catalog_url =
         std::env::var("ONEPACE_CATALOG_URL").unwrap_or_else(|_| DEFAULT_CATALOG_URL.to_owned());
@@ -89,9 +78,9 @@ async fn perform_catalog_sync(
         .unwrap_or_else(|| root.join("episodes_override.json"));
     let registry = EpisodeRegistry::with_source(repository.clone(), catalog_url, override_path)?;
     match registry.sync_catalog().await {
-        Ok(_) => query_catalog(catalog_pool).await,
+        Ok(_) => query_catalog(repository).await,
         Err(error @ (RegistryError::Http(_) | RegistryError::RemoteJson(_))) => {
-            let cached = query_catalog(catalog_pool).await?;
+            let cached = query_catalog(repository).await?;
             if !cached.is_empty() {
                 Ok(cached)
             } else {
@@ -103,21 +92,20 @@ async fn perform_catalog_sync(
 }
 
 #[tauri::command]
-async fn list_catalog(state: State<'_, Dashboard>) -> BridgeResult<Vec<CatalogEpisode>> {
-    bridge(query_catalog(&state.catalog).await)
+async fn list_catalog(state: State<'_, Dashboard>) -> BridgeResult<Vec<EpisodeCatalogEntry>> {
+    bridge(query_catalog(&state.repository).await)
 }
 
 #[tauri::command]
 async fn sync_catalog(
     app: tauri::AppHandle,
     state: State<'_, Dashboard>,
-) -> BridgeResult<Vec<CatalogEpisode>> {
+) -> BridgeResult<Vec<EpisodeCatalogEntry>> {
     bridge(
         async {
             let episodes = perform_catalog_sync(
                 &state.root,
                 &state.repository,
-                &state.catalog,
                 &state.catalog_sync,
             )
             .await?;
@@ -220,6 +208,12 @@ async fn pause_job(job_id: String, state: State<'_, Dashboard>) -> BridgeResult<
 }
 
 #[tauri::command]
+async fn delete_job(job_id: String, state: State<'_, Dashboard>) -> BridgeResult<()> {
+    let _edit = state.qa_edit.lock().await;
+    bridge(state.pipeline.delete_job(&job_id).await.map_err(Into::into))
+}
+
+#[tauri::command]
 async fn retry_job(
     job_id: String,
     state: State<'_, Dashboard>,
@@ -229,8 +223,13 @@ async fn retry_job(
         async {
             let job = find_job(&state, job_id.clone()).await?;
             if job.event.status == JobStatus::NeedsReview {
+                let _edit = state.qa_edit.lock().await;
                 player.suspend_for_rebuild(&job_id).await?;
-                trigger_audio_rebuild(&state, &job_id).await?;
+                if let Err(error) = trigger_audio_rebuild(&state, &job_id).await {
+                    let fallback = resolve_playable_final_mkv(&state, &job).await.ok();
+                    let _ = player.reload_after_rebuild(&job_id, fallback).await;
+                    return Err(error);
+                }
             } else {
                 state.pipeline.resume(&job_id).await?;
                 state.wake.notify_one();
@@ -242,7 +241,7 @@ async fn retry_job(
 }
 
 #[derive(Clone, Serialize)]
-struct QaFinding {
+pub(crate) struct QaFinding {
     stage: String,
     code: String,
     message: String,
@@ -273,7 +272,7 @@ struct TimelineSpan {
 }
 
 #[derive(Clone, Serialize)]
-struct CutBoundaryView {
+pub(crate) struct CutBoundaryView {
     cut_index: usize,
     raw_ms: u64,
     refined_ms: Option<u64>,
@@ -288,15 +287,15 @@ struct CutBoundaryView {
 }
 
 #[derive(Serialize)]
-struct TimelineMarker {
-    id: String,
-    stage: String,
-    code: String,
-    message: String,
-    timestamp_ms: u64,
-    cut_index: Option<usize>,
-    pre_rms_50ms: Option<f64>,
-    post_rms_50ms: Option<f64>,
+pub(crate) struct TimelineMarker {
+    pub id: String,
+    pub stage: String,
+    pub code: String,
+    pub message: String,
+    pub timestamp_ms: u64,
+    pub cut_index: Option<usize>,
+    pub pre_rms_50ms: Option<f64>,
+    pub post_rms_50ms: Option<f64>,
 }
 
 #[derive(Serialize)]
@@ -350,6 +349,8 @@ struct EditableEdl {
     edl: Edl,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     fixed_cut_indices: BTreeSet<usize>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    transcribed_phrases: bool,
 }
 
 #[tauri::command]
@@ -359,6 +360,188 @@ async fn inspect_qa(
     player: State<'_, player::Player>,
 ) -> BridgeResult<QaView> {
     bridge(build_qa_view(&state, &player, job_id).await)
+}
+
+#[tauri::command]
+async fn get_player_timeline_data(
+    job_id: String,
+    state: State<'_, Dashboard>,
+    player: State<'_, player::Player>,
+) -> BridgeResult<timeline::PlayerTimelineData> {
+    bridge(
+        async {
+            let job = find_job(&state, job_id.clone()).await?;
+            let dir = job_dir(&job)?;
+            let manifest: Option<Manifest> = runner::read_json(&job.manifest_path)?;
+            let view = build_qa_view(&state, &player, job_id.clone()).await?;
+            let edl = load_display_edl(dir, manifest.as_ref())?;
+            let markers = timeline::merge_markers(
+                &view.issues,
+                runner::read_json(&dir.join(SAFE_CUT_QA_FILE))?.as_ref(),
+                &view.cuts,
+            );
+            timeline::load_timeline_data(
+                job_id,
+                dir,
+                manifest.as_ref(),
+                edl.as_ref(),
+                view.duration_ms,
+                markers,
+            )
+            .await
+        }
+        .await,
+    )
+}
+
+#[tauri::command]
+async fn transcribe_timeline_range(
+    job_id: String,
+    start_ms: u64,
+    end_ms: u64,
+    app: tauri::AppHandle,
+    state: State<'_, Dashboard>,
+) -> BridgeResult<()> {
+    bridge(timeline::transcribe(&app, &state, &job_id, Some((start_ms, end_ms))).await)
+}
+
+#[tauri::command]
+async fn transcribe_full_episode(
+    job_id: String,
+    app: tauri::AppHandle,
+    state: State<'_, Dashboard>,
+) -> BridgeResult<()> {
+    bridge(timeline::transcribe(&app, &state, &job_id, None).await)
+}
+
+#[tauri::command]
+async fn preview_edl_edit(
+    job_id: String,
+    center_ms: u64,
+    segments: Vec<EdlSegment>,
+    app: tauri::AppHandle,
+    state: State<'_, Dashboard>,
+    player: State<'_, player::Player>,
+) -> BridgeResult<timeline::PreviewSliceView> {
+    bridge(
+        async {
+            let job = find_job(&state, job_id.clone()).await?;
+            let dir = job_dir(&job)?.canonicalize()?;
+            let _edit = state.qa_edit.lock().await;
+            let normalized = normalize_edited_segments(segments);
+            let slice_path = render_edl_preview_slice(&dir, center_ms, 8_000, Some(normalized))
+                .await
+                .context("Failed to render EDL preview snippet")?
+                .canonicalize()
+                .context("Preview slice artifact is unavailable")?;
+            ensure!(
+                slice_path.starts_with(&dir) && slice_path.is_file(),
+                "Invalid preview slice path"
+            );
+            let title = format!("{} · Preview Slice", episode_title(&state, &job).await);
+            player
+                .open_media(
+                    &app,
+                    job_id.clone(),
+                    player::MediaKind::PreviewSlice,
+                    slice_path.clone(),
+                    title,
+                    None,
+                )
+                .await?;
+            let payload = timeline::PreviewSliceView {
+                job_id,
+                path: slice_path,
+                center_ms,
+                window_ms: 8_000,
+            };
+            let _ = app.emit_to("player", "player-preview-slice", &payload);
+            let _ = app.emit_to("main", "player-preview-slice", &payload);
+            Ok(payload)
+        }
+        .await,
+    )
+}
+
+#[tauri::command]
+async fn apply_edl_and_rebuild(
+    job_id: String,
+    segments: Vec<EdlSegment>,
+    approve_after: bool,
+    state: State<'_, Dashboard>,
+    player: State<'_, player::Player>,
+) -> BridgeResult<QaView> {
+    bridge(
+        async {
+            let _edit = state.qa_edit.lock().await;
+            let job = find_job(&state, job_id.clone()).await?;
+            ensure!(
+                matches!(
+                    job.event.queue_state,
+                    QueueState::Finished | QueueState::Paused
+                ) && job.event.status != JobStatus::Running,
+                "Wait for the job to finish or pause before rebuilding audio"
+            );
+            let dir = job_dir(&job)?;
+            let mut manifest: Option<Manifest> = runner::read_json(&job.manifest_path)?;
+            let raw_edl_path = raw_edl_path(dir, manifest.as_ref())
+                .canonicalize()
+                .context("edl.json is unavailable")?;
+            ensure!(
+                raw_edl_path.starts_with(dir.canonicalize()?),
+                "Invalid editable EDL path"
+            );
+            let normalized = normalize_edited_segments(segments);
+            let edl = Edl {
+                segments: normalized,
+            };
+            validate_edl(&edl)?;
+            let original = fs::read(&raw_edl_path)?;
+            let fixed_cut_indices: BTreeSet<usize> =
+                (0..edl.segments.len().saturating_sub(1)).collect();
+            let document = EditableEdl {
+                edl,
+                fixed_cut_indices,
+                transcribed_phrases: false,
+            };
+            let updated = serde_json::to_vec_pretty(&document)?;
+
+            let original_manifest = fs::read(&job.manifest_path).ok();
+            if let Some(ref mut current_manifest) = manifest {
+                if approve_after {
+                    current_manifest
+                        .metadata
+                        .insert("approve_after_rebuild".into(), serde_json::Value::Bool(true));
+                } else {
+                    current_manifest.metadata.remove("approve_after_rebuild");
+                }
+            }
+
+            player.suspend_for_rebuild(&job_id).await?;
+            let rebuild = async {
+                write_atomic(dir, &raw_edl_path, &updated)?;
+                if let Some(ref current_manifest) = manifest {
+                    write_json_atomic(dir, &job.manifest_path, current_manifest)?;
+                }
+                if let Err(error) = trigger_audio_rebuild(&state, &job_id).await {
+                    write_atomic(dir, &raw_edl_path, &original)
+                        .context("Could not restore edl.json after scheduling failed")?;
+                    if let Some(prev_manifest) = &original_manifest {
+                        let _ = write_atomic(dir, &job.manifest_path, prev_manifest);
+                    }
+                    return Err(error);
+                }
+                Ok(())
+            };
+            if let Err(error) = rebuild.await {
+                let fallback = resolve_playable_final_mkv(&state, &job).await.ok();
+                let _ = player.reload_after_rebuild(&job_id, fallback).await;
+                return Err(error);
+            }
+            build_qa_view(&state, &player, job_id).await
+        }
+        .await,
+    )
 }
 
 #[tauri::command]
@@ -481,7 +664,10 @@ async fn seek_job_marker(
                 &player,
                 job_id.clone(),
                 player::MediaKind::FinalMkv,
-                Some(player::MarkerSeek { seconds: seek_seconds, id: marker_id.clone() }),
+                Some(player::MarkerSeek {
+                    seconds: seek_seconds,
+                    id: marker_id.clone(),
+                }),
             )
             .await?;
             let payload = HighlightMarkerEvent {
@@ -508,17 +694,33 @@ async fn apply_edl_adjustments(
         async {
             let _edit = state.qa_edit.lock().await;
             let job = find_job(&state, job_id.clone()).await?;
-            ensure!(matches!(job.event.queue_state, QueueState::Finished | QueueState::Paused) && job.event.status != JobStatus::Running,
-                "Wait for the job to finish or pause before rebuilding audio");
+            ensure!(
+                matches!(
+                    job.event.queue_state,
+                    QueueState::Finished | QueueState::Paused
+                ) && job.event.status != JobStatus::Running,
+                "Wait for the job to finish or pause before rebuilding audio"
+            );
             let dir = job_dir(&job)?;
             let manifest: Option<Manifest> = runner::read_json(&job.manifest_path)?;
-            let raw_edl_path = raw_edl_path(dir, manifest.as_ref()).canonicalize().context("edl.json is unavailable")?;
-            ensure!(raw_edl_path.starts_with(dir.canonicalize()?), "Invalid editable EDL path");
+            let raw_edl_path = raw_edl_path(dir, manifest.as_ref())
+                .canonicalize()
+                .context("edl.json is unavailable")?;
+            ensure!(
+                raw_edl_path.starts_with(dir.canonicalize()?),
+                "Invalid editable EDL path"
+            );
             let original = fs::read(&raw_edl_path)?;
             let mut document: EditableEdl = serde_json::from_slice(&original)?;
-            if adjustments.nudges.iter().any(|nudge| nudge.delta_ms != 0) {
+            if !document.transcribed_phrases
+                && (adjustments.global_offset_delta_ms != 0
+                    || adjustments.nudges.iter().any(|nudge| nudge.delta_ms != 0))
+            {
                 if let Some(refined) = read_refined_edl(dir)? {
-                    ensure!(same_segment_sequence(&document.edl, &refined), "The rendered EDL is stale for this job");
+                    ensure!(
+                        same_segment_sequence(&document.edl, &refined),
+                        "The rendered EDL is stale for this job"
+                    );
                     document.edl = refined;
                 }
             }
@@ -538,8 +740,13 @@ async fn apply_edl_adjustments(
                     "Cut index {} is out of range",
                     nudge.cut_index
                 );
-                ensure!(submitted.insert(nudge.cut_index), "Cut {} is listed more than once", nudge.cut_index);
-                let (left_slice, right_slice) = document.edl.segments.split_at_mut(nudge.cut_index + 1);
+                ensure!(
+                    submitted.insert(nudge.cut_index),
+                    "Cut {} is listed more than once",
+                    nudge.cut_index
+                );
+                let (left_slice, right_slice) =
+                    document.edl.segments.split_at_mut(nudge.cut_index + 1);
                 apply_cut_nudge(
                     &mut left_slice[nudge.cut_index],
                     &mut right_slice[0],
@@ -549,6 +756,11 @@ async fn apply_edl_adjustments(
             }
 
             if adjustments.global_offset_delta_ms != 0 {
+                // A global timing adjustment changes source reads, not the
+                // destination cut positions the operator is reviewing.
+                document
+                    .fixed_cut_indices
+                    .extend(0..document.edl.segments.len().saturating_sub(1));
                 for segment in &mut document.edl.segments {
                     if let EdlSegmentKind::Match {
                         manual_offset_ms, ..
@@ -563,7 +775,10 @@ async fn apply_edl_adjustments(
                 }
             }
 
-            ensure!(!submitted.is_empty() || adjustments.global_offset_delta_ms != 0, "No EDL adjustments were supplied");
+            ensure!(
+                !submitted.is_empty() || adjustments.global_offset_delta_ms != 0,
+                "No EDL adjustments were supplied"
+            );
             validate_edl(&document.edl)?;
             let updated = serde_json::to_vec_pretty(&document)?;
 
@@ -571,7 +786,8 @@ async fn apply_edl_adjustments(
             let rebuild = async {
                 write_atomic(dir, &raw_edl_path, &updated)?;
                 if let Err(error) = trigger_audio_rebuild(&state, &job_id).await {
-                    write_atomic(dir, &raw_edl_path, &original).context("Could not restore edl.json after scheduling failed")?;
+                    write_atomic(dir, &raw_edl_path, &original)
+                        .context("Could not restore edl.json after scheduling failed")?;
                     return Err(error);
                 }
                 Ok(())
@@ -613,25 +829,38 @@ async fn open_job_media(
 ) -> Result<()> {
     let _edit = state.qa_edit.lock().await;
     let job = find_job(state, job_id.clone()).await?;
-    ensure!(!player.is_rebuilding(&job_id) && !(job.audio_only && job.event.queue_state == QueueState::Queued),
-        "Playback will be available after the audio rebuild");
+    ensure!(
+        !player.is_rebuilding(&job_id)
+            && !(job.audio_only && job.event.queue_state == QueueState::Queued),
+        "Playback will be available after the audio rebuild"
+    );
     let directory = job_dir(&job)?.canonicalize()?;
-    let (filename, suffix) = match kind {
-        player::MediaKind::FinalMkv => (FINAL_MKV_FILE, None),
+    let (path, suffix) = match kind {
+        player::MediaKind::FinalMkv => (directory.join(FINAL_MKV_FILE), None),
+        player::MediaKind::PreviewSlice => (latest_preview_slice(&directory)?, Some("Preview Slice")),
         player::MediaKind::QaReel => {
             if !directory.join(qa_reel::FILE).is_file()
-                && let Some(report) = runner::read_json::<AuditReport>(&directory.join(REPORT_FILE))?
+                && let Some(report) =
+                    runner::read_json::<AuditReport>(&directory.join(REPORT_FILE))?
                 && !report.reel_timestamps_ms.is_empty()
             {
-                qa_reel::generate(&directory, &report).await?;
+                if let Err(error) = qa_reel::generate(&directory, &report).await {
+                    if !directory.join(QA_REEL_FILE).is_file() {
+                        return Err(error);
+                    }
+                }
             }
-            (if directory.join(qa_reel::FILE).is_file() { qa_reel::FILE } else { QA_REEL_FILE }, Some("QA Reel"))
+            let filename = if directory.join(qa_reel::FILE).is_file() {
+                qa_reel::FILE
+            } else {
+                QA_REEL_FILE
+            };
+            (directory.join(filename), Some("QA Reel"))
         }
     };
-    let media = directory
-        .join(filename)
+    let media = path
         .canonicalize()
-        .with_context(|| format!("{filename} is unavailable for this job"))?;
+        .with_context(|| format!("{} is unavailable for this job", path.display()))?;
     if !media.starts_with(&directory) || !media.is_file() {
         bail!("Invalid playback artifact");
     }
@@ -683,9 +912,15 @@ async fn build_qa_view(
     let safe_cuts: Option<SafeCutReport> = runner::read_json(&dir.join(SAFE_CUT_QA_FILE))?;
     let offset: Option<AudioOffsetReport> = runner::read_json(&dir.join(OFFSET_QA_FILE))?;
     let ingest: Option<IngestReport> = runner::read_json(&dir.join(INGEST_QA_FILE))?;
-    let raw_edl: Option<Edl> = runner::read_json(&raw_edl_path(dir, manifest.as_ref()))?;
-    let refined_edl = read_refined_edl(dir)?;
-    let display_edl = refined_edl.as_ref().or(raw_edl.as_ref());
+    let document: Option<EditableEdl> = runner::read_json(&raw_edl_path(dir, manifest.as_ref()))?;
+    let raw_edl = document.as_ref().map(|document| &document.edl);
+    let transcribed = document.as_ref().is_some_and(|document| document.transcribed_phrases);
+    let refined_edl = if transcribed {
+        None
+    } else {
+        read_refined_edl(dir)?
+    };
+    let display_edl = refined_edl.as_ref().or(raw_edl);
 
     let mut issues: Vec<QaFinding> = state
         .repository
@@ -696,8 +931,12 @@ async fn build_qa_view(
         .collect();
     if let Some(audit) = &report {
         for stage_report in &audit.qa.stage_reports {
-            issues.retain(|issue| issue.stage != stage_report.stage);
             for issue in &stage_report.issues {
+                issues.retain(|old| {
+                    old.stage != stage_report.stage
+                        || old.code != issue.code
+                        || old.timestamp_ms != issue.timestamp_ms
+                });
                 issues.push(QaFinding {
                     stage: stage_report.stage.clone(),
                     code: issue.code.clone(),
@@ -722,8 +961,7 @@ async fn build_qa_view(
         .map(|edl| build_timeline_spans(edl, duration_ms))
         .unwrap_or_default();
     let cuts = raw_edl
-        .as_ref()
-        .map(|edl| build_cut_views(edl, refined_edl.as_ref(), safe_cuts.as_ref()))
+        .map(|edl| build_cut_views(edl, refined_edl.as_ref(), safe_cuts.as_ref().filter(|_| !transcribed)))
         .unwrap_or_default();
     let markers = build_markers(&issues, safe_cuts.as_ref(), &cuts);
 
@@ -747,8 +985,12 @@ async fn build_qa_view(
 
     let artifacts = QaArtifactsView {
         final_mkv: dir.join(FINAL_MKV_FILE).is_file(),
-        qa_reel: dir.join(qa_reel::FILE).is_file() || dir.join(QA_REEL_FILE).is_file()
-            || (dir.join(FINAL_MKV_FILE).is_file() && report.as_ref().is_some_and(|report| !report.reel_timestamps_ms.is_empty())),
+        qa_reel: dir.join(qa_reel::FILE).is_file()
+            || dir.join(QA_REEL_FILE).is_file()
+            || (dir.join(FINAL_MKV_FILE).is_file()
+                && report
+                    .as_ref()
+                    .is_some_and(|report| !report.reel_timestamps_ms.is_empty())),
         match_plot: dir.join(MATCH_PLOT_FILE).is_file() || has_edl,
         cuts_contact_sheet: dir.join(CUTS_CONTACT_SHEET_FILE).is_file()
             || (has_edl && has_one_pace),
@@ -783,13 +1025,16 @@ fn raw_edl_path(dir: &Path, manifest: Option<&Manifest>) -> PathBuf {
 }
 
 fn load_display_edl(dir: &Path, manifest: Option<&Manifest>) -> Result<Option<Edl>> {
-    if let Some(refined) = read_refined_edl(dir)? {
+    let document: Option<EditableEdl> = runner::read_json(&raw_edl_path(dir, manifest))?;
+    if !document.as_ref().is_some_and(|document| document.transcribed_phrases)
+        && let Some(refined) = read_refined_edl(dir)?
+    {
         return Ok(Some(refined));
     }
-    runner::read_json::<Edl>(&raw_edl_path(dir, manifest))
+    Ok(document.map(|document| document.edl))
 }
 
-fn read_refined_edl(dir: &Path) -> Result<Option<Edl>> {
+pub(crate) fn read_refined_edl(dir: &Path) -> Result<Option<Edl>> {
     match runner::read_json(&dir.join(SAFE_CUT_EDL_FILE))? {
         Some(edl) => Ok(Some(edl)),
         None => runner::read_json(&dir.join("safe_cut_edl.json")),
@@ -798,11 +1043,23 @@ fn read_refined_edl(dir: &Path) -> Result<Option<Edl>> {
 
 fn same_segment_sequence(raw: &Edl, refined: &Edl) -> bool {
     raw.segments.len() == refined.segments.len()
-        && raw.segments.iter().zip(&refined.segments).all(|(raw, refined)| match (&raw.kind, &refined.kind) {
-            (EdlSegmentKind::Gap, EdlSegmentKind::Gap) => true,
-            (EdlSegmentKind::Match { donor_file: raw, .. }, EdlSegmentKind::Match { donor_file: refined, .. }) => raw == refined,
-            _ => false,
-        })
+        && raw
+            .segments
+            .iter()
+            .zip(&refined.segments)
+            .all(|(raw, refined)| match (&raw.kind, &refined.kind) {
+                (EdlSegmentKind::Gap, EdlSegmentKind::Gap) => true,
+                (
+                    EdlSegmentKind::Match {
+                        donor_file: raw, ..
+                    },
+                    EdlSegmentKind::Match {
+                        donor_file: refined,
+                        ..
+                    },
+                ) => raw == refined,
+                _ => false,
+            })
 }
 
 fn build_timeline_spans(edl: &Edl, timeline_end: u64) -> Vec<TimelineSpan> {
@@ -881,7 +1138,11 @@ fn risk_reason_label(reason: &RiskReason) -> &'static str {
     }
 }
 
-fn build_cut_views(raw_edl: &Edl, refined: Option<&Edl>, safe_cuts: Option<&SafeCutReport>) -> Vec<CutBoundaryView> {
+fn build_cut_views(
+    raw_edl: &Edl,
+    refined: Option<&Edl>,
+    safe_cuts: Option<&SafeCutReport>,
+) -> Vec<CutBoundaryView> {
     let refined = refined.filter(|edl| same_segment_sequence(raw_edl, edl));
     let assessments: &[CutAssessment] = safe_cuts.map_or(&[], |report| &report.cuts);
     let mut assessment_cursor = 0_usize;
@@ -910,7 +1171,9 @@ fn build_cut_views(raw_edl: &Edl, refined: Option<&Edl>, safe_cuts: Option<&Safe
             None
         };
 
-        let edits = refined.map(|edl| &edl.segments[index..=index+1]).unwrap_or(pair);
+        let edits = refined
+            .map(|edl| &edl.segments[index..=index + 1])
+            .unwrap_or(pair);
         let mut min_nudge_ms = 0_i64;
         for delta in (-500..0).rev() {
             let mut l = edits[0].clone();
@@ -939,7 +1202,9 @@ fn build_cut_views(raw_edl: &Edl, refined: Option<&Edl>, safe_cuts: Option<&Safe
         views.push(CutBoundaryView {
             cut_index: index,
             raw_ms,
-            refined_ms: refined.map(|_| edits[0].dst_end_ms).or_else(|| matched_assessment.map(|item| item.refined_ms)),
+            refined_ms: refined
+                .map(|_| edits[0].dst_end_ms)
+                .or_else(|| matched_assessment.map(|item| item.refined_ms)),
             min_nudge_ms,
             max_nudge_ms,
             outgoing_kind: segment_kind_label(left),
@@ -953,7 +1218,7 @@ fn build_cut_views(raw_edl: &Edl, refined: Option<&Edl>, safe_cuts: Option<&Safe
     views
 }
 
-fn build_markers(
+pub(crate) fn build_markers(
     issues: &[QaFinding],
     safe_cuts: Option<&SafeCutReport>,
     cuts: &[CutBoundaryView],
@@ -1107,6 +1372,13 @@ fn validate_edl(edl: &Edl) -> Result<()> {
     Ok(())
 }
 
+fn normalize_edited_segments(mut segments: Vec<EdlSegment>) -> Vec<EdlSegment> {
+    for segment in &mut segments {
+        segment.tempo_factor = segment.clamped_tempo_factor();
+    }
+    segments
+}
+
 fn write_atomic(dir: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
     fs::create_dir_all(dir)?;
@@ -1117,7 +1389,7 @@ fn write_atomic(dir: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn write_json_atomic<T: Serialize>(dir: &Path, path: &Path, value: &T) -> Result<()> {
+pub(crate) fn write_json_atomic<T: Serialize>(dir: &Path, path: &Path, value: &T) -> Result<()> {
     write_atomic(dir, path, &serde_json::to_vec_pretty(value)?)
 }
 
@@ -1145,7 +1417,10 @@ fn encode_base64(bytes: &[u8]) -> String {
 }
 
 async fn handle_finished_progress(app: &tauri::AppHandle, progress: &ProgressEvent) {
-    if progress.queue_state != QueueState::Finished {
+    if !matches!(
+        progress.queue_state,
+        QueueState::Finished | QueueState::Cancelled
+    ) {
         return;
     }
     let Some(state) = app.try_state::<Dashboard>() else {
@@ -1154,6 +1429,9 @@ async fn handle_finished_progress(app: &tauri::AppHandle, progress: &ProgressEve
     let Some(player) = app.try_state::<player::Player>() else {
         return;
     };
+    if progress.queue_state == QueueState::Cancelled && !player.is_rebuilding(&progress.job_id) {
+        return;
+    }
     let final_mkv = match find_job(&state, progress.job_id.clone()).await {
         Ok(job) => resolve_playable_final_mkv(&state, &job).await.ok(),
         Err(_) => None,
@@ -1197,25 +1475,24 @@ fn data_root(app: &tauri::AppHandle) -> Result<PathBuf> {
 
 async fn start(app: tauri::AppHandle, root: PathBuf) -> Result<()> {
     tokio::fs::create_dir_all(&root).await?;
+    let cache_dir = root.join("cache");
+    let jobs_dir = root.join("jobs");
+    tokio::fs::create_dir_all(&cache_dir).await?;
+    tokio::fs::create_dir_all(&jobs_dir).await?;
+    app.state::<player::Player>()
+        .configure(root.join("settings.json"), cache_dir.clone());
+    let asset_scope = app.asset_protocol_scope();
+    let _ = asset_scope.allow_directory(&jobs_dir, true);
+    let _ = asset_scope.allow_directory(&cache_dir, true);
     let database = root.join("onepace.db");
     let repository = Repository::open(&database).await?;
-    let catalog = SqlitePoolOptions::new()
-        .max_connections(2)
-        .connect_with(
-            SqliteConnectOptions::new()
-                .filename(&database)
-                .read_only(true)
-                .busy_timeout(Duration::from_secs(5)),
-        )
-        .await?;
-    let pipeline = PipelineManager::open(&database, &root.join("jobs"), 1).await?;
+    let pipeline = PipelineManager::open(&database, &jobs_dir, 1).await?;
     let wake = Arc::new(Notify::new());
     let catalog_sync = Arc::new(AsyncMutex::new(()));
     let mut events = pipeline.subscribe();
     app.manage(Dashboard {
         root: root.clone(),
         repository: repository.clone(),
-        catalog: catalog.clone(),
         catalog_sync: catalog_sync.clone(),
         qa_edit: AsyncMutex::new(()),
         pipeline: pipeline.clone(),
@@ -1225,11 +1502,9 @@ async fn start(app: tauri::AppHandle, root: PathBuf) -> Result<()> {
         let sync_app = app.clone();
         let sync_root = root.clone();
         let sync_repo = repository.clone();
-        let sync_pool = catalog;
         let sync_lock = catalog_sync;
         tauri::async_runtime::spawn(async move {
-            if let Ok(episodes) =
-                perform_catalog_sync(&sync_root, &sync_repo, &sync_pool, &sync_lock).await
+            if let Ok(episodes) = perform_catalog_sync(&sync_root, &sync_repo, &sync_lock).await
             {
                 let _ = sync_app.emit_to("main", "catalog-updated", &episodes);
             }
@@ -1282,8 +1557,20 @@ async fn start(app: tauri::AppHandle, root: PathBuf) -> Result<()> {
 }
 
 fn main() {
+    if let Some(code) = log_tools::run_if_proxy() {
+        std::process::exit(code);
+    }
+    job_logs::install_tracing().expect("initialize desktop tracing");
     tauri::Builder::default()
         .manage(player::Player::default())
+        .manage(job_logs::LogWatchers::default())
+        .on_window_event(|window, event| {
+            if matches!(event, tauri::WindowEvent::Destroyed)
+                && let Some(watchers) = window.try_state::<job_logs::LogWatchers>()
+            {
+                watchers.clear_window(window.label());
+            }
+        })
         .setup(|app| {
             let handle = app.handle().clone();
             let root = data_root(&handle)?;
@@ -1296,16 +1583,29 @@ fn main() {
             list_jobs,
             queue_batch,
             pause_job,
+            delete_job,
             retry_job,
+            job_logs::get_job_logs,
+            job_logs::watch_job_logs,
+            job_logs::unwatch_job_logs,
             inspect_qa,
             qa_artifact_image,
             play_job,
             play_qa_reel,
             seek_job_marker,
             apply_edl_adjustments,
+            get_player_timeline_data,
+            preview_edl_edit,
+            transcribe_timeline_range,
+            transcribe_full_episode,
+            apply_edl_and_rebuild,
             player::player_attach,
             player::player_state,
-            player::player_control
+            player::player_control,
+            player::get_player_backend_status,
+            player::set_libmpv_path,
+            player::browse_libmpv_path,
+            player::player_prepare_fallback
         ])
         .run(tauri::generate_context!())
         .expect("error while running OnePace Sync");
@@ -1320,10 +1620,10 @@ mod tests {
     fn sample_edl() -> Edl {
         Edl {
             segments: vec![
-                EdlSegment {
-                    dst_start_ms: 1_000,
-                    dst_end_ms: 10_000,
-                    kind: EdlSegmentKind::Match {
+                EdlSegment::new(
+                    1_000,
+                    10_000,
+                    EdlSegmentKind::Match {
                         donor_file: PathBuf::from("ep01.mkv"),
                         src_start_ms: 5_000,
                         src_end_ms: 14_000,
@@ -1331,16 +1631,12 @@ mod tests {
                         avg_hamming: 2.0,
                         manual_offset_ms: None,
                     },
-                },
-                EdlSegment {
-                    dst_start_ms: 10_000,
-                    dst_end_ms: 14_000,
-                    kind: EdlSegmentKind::Gap,
-                },
-                EdlSegment {
-                    dst_start_ms: 14_000,
-                    dst_end_ms: 25_000,
-                    kind: EdlSegmentKind::Match {
+                ),
+                EdlSegment::new(10_000, 14_000, EdlSegmentKind::Gap),
+                EdlSegment::new(
+                    14_000,
+                    25_000,
+                    EdlSegmentKind::Match {
                         donor_file: PathBuf::from("ep01.mkv"),
                         src_start_ms: 20_000,
                         src_end_ms: 31_000,
@@ -1348,7 +1644,7 @@ mod tests {
                         avg_hamming: 3.0,
                         manual_offset_ms: Some(40),
                     },
-                },
+                ),
             ],
         }
     }

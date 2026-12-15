@@ -1,9 +1,10 @@
 import { StrictMode, useCallback, useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import { Activity, AudioLines, Check, ChevronDown, ChevronRight, CircleAlert, CircleCheck, Clock3, Clapperboard, LayoutDashboard, ListVideo, LoaderCircle, Pause, Play, Plus, RotateCcw, Search, ShieldCheck, X } from 'lucide-react'
+import { Activity, AudioLines, Check, ChevronDown, ChevronRight, CircleAlert, CircleCheck, Clock3, Clapperboard, LayoutDashboard, ListVideo, LoaderCircle, Pause, Play, Plus, RotateCcw, Search, ShieldCheck, Terminal, Trash2, X } from 'lucide-react'
 import '@fontsource-variable/manrope'
 import { api, native, subscribe, type Episode, type Job, type QaView, type Selection, type Stage } from './api'
-import { CatalogDialog, QaDialog, QueueDialog } from './dialogs'
+import { CatalogDialog, DeleteJobDialog, QaDialog, QueueDialog } from './dialogs'
+import { JobConsole } from './job-console'
 import './styles.css'
 
 const stageOrder: Stage[] = ['download', 'ingest', 'match', 'calibrate', 'build-audio', 'audit', 'upload']
@@ -43,10 +44,11 @@ function StageTrack({ job }: { job: Job }) {
   })}</ol>
 }
 
-function JobRow({ job, episode, busy, action }: { job: Job; episode?: Episode; busy: boolean; action: (name: 'pause' | 'retry' | 'inspect' | 'play', job: Job) => void }) {
+function JobRow({ job, episode, busy, action, onConsole, onDelete }: { job: Job; episode?: Episode; busy: boolean; action: (name: 'pause' | 'retry' | 'inspect' | 'play', job: Job) => void; onConsole: (job: Job) => void; onDelete: (job: Job) => void }) {
   const status = disposition(job)
   const retryable = job.event.queue_state === 'Paused' || (job.event.queue_state === 'Finished' && ['Failed', 'NeedsReview'].includes(job.event.status))
   const pausable = job.event.queue_state === 'Queued'
+  const running = pausable && job.event.status === 'Running'
   const qaTone = job.qa_score === null ? 'unscored' : job.qa_score >= 90 ? 'score-good' : job.qa_score >= 70 ? 'score-review' : 'score-bad'
   const title = episode?.title ?? job.episode_id
   return <tr>
@@ -57,8 +59,10 @@ function JobRow({ job, episode, busy, action }: { job: Job; episode?: Episode; b
     <td><div className="row-actions">
       <button className="icon-button" title="Play" aria-label={`Play ${title}`} disabled={busy || !job.playable} onClick={() => action('play', job)}><Play size={15} /></button>
       <button className="icon-button" title="Inspect QA" aria-label={`Inspect QA for ${title}`} disabled={busy || (!job.reviewable && !job.error && !retryable)} onClick={() => action('inspect', job)}><ShieldCheck size={16} /></button>
+      <button type="button" className="icon-button console-action" title="Console" aria-label={`Console for ${title}`} onClick={() => onConsole(job)}><Terminal size={16} /></button>
       {retryable ? <button className="icon-button" title={job.event.queue_state === 'Paused' ? 'Resume' : 'Retry'} aria-label={`Retry or resume ${title}`} disabled={busy} onClick={() => action('retry', job)}><RotateCcw size={16} /></button>
       : <button className="icon-button" title="Pause" aria-label={`Pause ${title}`} disabled={busy || !pausable} onClick={() => action('pause', job)}><Pause size={16} /></button>}
+      <button type="button" className="icon-button delete-job-action" title={running ? 'Pause processing before deleting' : 'Delete queue entry'} aria-label={`Delete ${title} from queue`} disabled={busy || running} onClick={() => onDelete(job)}><Trash2 size={15} /></button>
     </div></td>
   </tr>
 }
@@ -79,6 +83,8 @@ function App() {
   const [catalogError, setCatalogError] = useState('')
   const catalogRevision = useRef(0)
   const [inspecting, setInspecting] = useState<{ jobId: string; title: string; data: QaView } | null>(null)
+  const [consoleJob, setConsoleJob] = useState<Job | null>(null)
+  const [deletingJob, setDeletingJob] = useState<Job | null>(null)
   const inspectingId = useRef<string | null>(null)
   inspectingId.current = inspecting?.jobId ?? null
   const [busy, setBusy] = useState<Set<string>>(() => new Set())
@@ -91,6 +97,7 @@ function App() {
       const snapshot = await api.jobs()
       if (revision === request.current) {
         setJobs(snapshot)
+        setBatchId((current) => current && !snapshot.some((job) => job.batch_id === current) ? '' : current)
         const openJobId = inspectingId.current
         if (openJobId) {
           api.inspect(openJobId).then((fresh) => {
@@ -176,6 +183,7 @@ function App() {
   const approved = jobs.filter((job) => job.event.status === 'AutoApprove')
   const focusBatch = working[0]?.batch_id ?? queued[0]?.batch_id ?? jobs[0]?.batch_id
   const focus = focusBatch ? batches.get(focusBatch) ?? [] : []
+  const batchConsoleJob = working[0] ?? queued[0] ?? focus[0]
   const finished = focus.filter((job) => job.event.queue_state === 'Finished').length
   const batchProgress = focus.length ? Math.round(focus.reduce((sum, job) => sum + job.event.progress_pct, 0) / focus.length) : 0
   const scoped = batchId ? batches.get(batchId) ?? [] : jobs
@@ -205,7 +213,7 @@ function App() {
         <section className="batch-card" aria-label="Batch overview">
           <div className="batch-copy"><div className="batch-label"><span />{working.length || queued.length ? 'Active batch' : focus.length ? 'Recent batch' : 'Batch overview'}</div><h2>{focus.length ? batchTitle(focus) : 'No batches queued'}</h2><p>{focus.length ? `${focus[0].studio} · ${finished} of ${focus.length} jobs complete` : 'Select episodes or an entire arc to get started.'}</p></div>
           <div className="waveform" aria-hidden="true">{waveform.map((height, index) => <i key={index} style={{ height: `${height}%`, opacity: 0.17 + (index / waveform.length) * 0.55 }} />)}</div>
-          <div className="batch-meter"><div><span>Batch progress</span><strong>{batchProgress}%</strong></div><progress max="100" value={batchProgress} aria-label="Batch progress" /></div>
+          <div className="batch-meter"><div><span>Batch progress</span><strong>{batchProgress}%</strong></div><progress max="100" value={batchProgress} aria-label="Batch progress" />{batchConsoleJob && <button type="button" className="batch-console-button" onClick={() => setConsoleJob(batchConsoleJob)}><Terminal size={15} />Console</button>}</div>
         </section>
 
         <section className="stats" aria-label="Queue summary">
@@ -216,7 +224,7 @@ function App() {
           <div className="queue-heading"><div><h2 id="queue-heading">Batch queue</h2><p>{jobs.length} {jobs.length === 1 ? 'job' : 'jobs'} across {batches.size} {batches.size === 1 ? 'batch' : 'batches'}</p></div><label className="batch-select"><select aria-label="Filter by batch" value={batchId} onChange={(event) => setBatchId(event.target.value)}><option value="">All batches</option>{[...batches.entries()].map(([id, items]) => <option value={id} key={id}>{batchTitle(items)} · {id.slice(0, 8)}</option>)}</select><ChevronDown size={15} /></label></div>
           <div className="queue-board">
             <div className="queue-toolbar"><div className="filter-tabs" aria-label="Filter job status">{filters.map((item) => <button type="button" key={item} onClick={() => setFilter(item)} aria-pressed={filter === item}>{item}<span>{scoped.filter((job) => matchesFilter(job, item)).length}</span></button>)}</div><label className="job-search"><Search size={15} /><input type="search" aria-label="Search jobs" placeholder="Search jobs" value={search} onChange={(event) => setSearch(event.target.value)} /></label></div>
-            <div className="table-scroll"><table><thead><tr><th scope="col">Episode</th><th scope="col">Pipeline stages</th><th scope="col">Status</th><th scope="col">QA score</th><th scope="col" className="actions-heading">Actions</th></tr></thead><tbody>{visible.map((job) => <JobRow key={job.event.job_id} job={job} episode={episodeById.get(job.episode_id)} busy={busy.has(job.event.job_id)} action={(name, selected) => void action(name, selected)} />)}</tbody></table></div>
+            <div className="table-scroll"><table><thead><tr><th scope="col">Episode</th><th scope="col">Pipeline stages</th><th scope="col">Status</th><th scope="col">QA score</th><th scope="col" className="actions-heading">Actions</th></tr></thead><tbody>{visible.map((job) => <JobRow key={job.event.job_id} job={job} episode={episodeById.get(job.episode_id)} busy={busy.has(job.event.job_id)} action={(name, selected) => void action(name, selected)} onConsole={setConsoleJob} onDelete={setDeletingJob} />)}</tbody></table></div>
             {!visible.length && <div className="queue-empty">{loading ? <LoaderCircle size={24} className="animate-spin" /> : <ListVideo size={26} />}<strong>{loading ? 'Loading jobs…' : jobs.length ? 'No matching jobs' : 'Your queue is empty'}</strong>{!loading && !jobs.length && <button type="button" className="text-button" onClick={() => setCatalogOpen(true)}>Browse the episode catalog <ChevronRight size={15} /></button>}</div>}
             {visible.length > 0 && <div className="queue-footer">Showing {visible.length} of {scoped.length} jobs<span><i /> Stage updates live</span></div>}
           </div>
@@ -226,6 +234,13 @@ function App() {
     {catalogOpen && <CatalogDialog episodes={catalog} catalogSync={catalogSync} onQueue={(arc) => { setCatalogOpen(false); setQueueArc(arc) }} onClose={() => setCatalogOpen(false)} />}
     {queueArc !== null && <QueueDialog episodes={catalog} initialArc={queueArc} catalogSync={catalogSync} onQueue={queue} onClose={() => setQueueArc(null)} />}
     {inspecting && <QaDialog title={inspecting.title} data={inspecting.data} onUpdate={(next) => setInspecting((current) => current ? { ...current, data: next } : null)} onClose={() => setInspecting(null)} />}
+    {consoleJob && <JobConsole key={consoleJob.event.job_id} jobId={consoleJob.event.job_id} title={episodeById.get(consoleJob.episode_id)?.title ?? consoleJob.episode_id} onClose={() => setConsoleJob(null)} />}
+    {deletingJob && <DeleteJobDialog title={episodeById.get(deletingJob.episode_id)?.title ?? deletingJob.episode_id} onClose={() => setDeletingJob(null)} onDelete={async () => {
+      const id = deletingJob.event.job_id
+      await api.deleteJob(id)
+      setJobs((current) => current.filter((job) => job.event.job_id !== id))
+      await refresh()
+    }} />}
   </div>
 }
 

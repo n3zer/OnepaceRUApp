@@ -20,17 +20,22 @@ libloading = "0.8"
 matcher = { path = "../../../crates/matcher" }
 pipeline = { path = "../../../crates/pipeline" }
 qa-auditor = { path = "../../../crates/qa-auditor" }
+same-file = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sqlx = { version = "0.8", default-features = false, features = ["sqlite", "runtime-tokio", "macros"] }
 storage = { path = "../../../crates/storage" }
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["protocol-asset"] }
 tempfile = "3"
 tokio = { version = "1", features = ["fs", "process", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = "0.3"
 url = { version = "2", features = ["serde"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_UI_Controls_Dialogs", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
 
 [features]
 custom-protocol = ["tauri/custom-protocol"]

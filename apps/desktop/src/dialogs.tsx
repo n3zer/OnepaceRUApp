@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
-import { ArrowRight, ListVideo, RotateCw, ShieldAlert, X } from 'lucide-react'
+import { ArrowRight, ListVideo, RotateCw, ShieldAlert, Trash2, X } from 'lucide-react'
 import { api, type Episode, type QaView, type Selection, type TimelineMarker } from './api'
 import { QaInspector } from './qa-inspector'
 
@@ -22,6 +22,34 @@ function Dialog({ title, onClose, children, icon, drawer = false }: {
   </dialog>
 }
 
+export function DeleteJobDialog({ title, onDelete, onClose }: {
+  title: string; onDelete: () => Promise<void>; onClose: () => void
+}) {
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  async function confirm() {
+    setBusy(true)
+    setError('')
+    try {
+      await onDelete()
+      onClose()
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause))
+      setBusy(false)
+    }
+  }
+  return <Dialog title="Delete queue entry" icon={<Trash2 size={19} />} onClose={() => { if (!busy) onClose() }}>
+    <p className="delete-job-copy">Remove <strong>{title}</strong> from the batch queue?</p>
+    {error && <p className="dialog-error" role="alert">{error}</p>}
+    <div className="dialog-footer delete-job-footer">
+      <button type="button" className="secondary-button" disabled={busy} onClick={onClose}>Cancel</button>
+      <button type="button" className="delete-job-button" disabled={busy} onClick={() => void confirm()}>
+        <Trash2 size={15} />{busy ? 'Deleting…' : 'Delete queue entry'}
+      </button>
+    </div>
+  </Dialog>
+}
+
 interface CatalogSync {
   sync: () => void
   syncing: boolean
@@ -34,10 +62,26 @@ function SyncCatalogButton({ sync, syncing }: Omit<CatalogSync, 'syncError'>) {
   </button>
 }
 
+function catalogArcs(episodes: Episode[]) {
+  const arcs = new Map<string, { order: number; firstOriginal: number }>()
+  for (const episode of episodes) {
+    const order = episode.arc_order > 0 ? episode.arc_order : Infinity
+    const firstOriginal = episode.earliest_original_episode_number ?? Infinity
+    const current = arcs.get(episode.arc)
+    arcs.set(episode.arc, {
+      order: Math.min(current?.order ?? Infinity, order),
+      firstOriginal: Math.min(current?.firstOriginal ?? Infinity, firstOriginal),
+    })
+  }
+  return [...arcs.entries()]
+    .sort(([, a], [, b]) => a.order - b.order || a.firstOriginal - b.firstOriginal)
+    .map(([name]) => name)
+}
+
 export function CatalogDialog({ episodes, catalogSync, onQueue, onClose }: {
   episodes: Episode[]; catalogSync: CatalogSync; onQueue: (arc: string) => void; onClose: () => void
 }) {
-  const arcs = Array.from(new Set(episodes.map((episode) => episode.arc)))
+  const arcs = catalogArcs(episodes)
   const [selected, setSelected] = useState('')
   const arc = arcs.includes(selected) ? selected : (arcs[0] ?? '')
   return <Dialog title="Episode catalog" icon={<ListVideo size={20} />} onClose={onClose}>
@@ -61,7 +105,7 @@ export function QueueDialog({ episodes, initialArc, catalogSync, onQueue, onClos
   episodes: Episode[]; initialArc?: string; catalogSync: CatalogSync;
   onQueue: (selection: Selection, studio: string) => Promise<void>; onClose: () => void
 }) {
-  const arcs = Array.from(new Set(episodes.map((episode) => episode.arc)))
+  const arcs = catalogArcs(episodes)
   const [selected, setSelected] = useState(initialArc ?? '')
   const arc = arcs.includes(selected) ? selected : (arcs[0] ?? '')
   const [studio, setStudio] = useState('AniLibria')

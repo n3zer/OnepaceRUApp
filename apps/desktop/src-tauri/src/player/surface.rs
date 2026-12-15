@@ -40,8 +40,8 @@ pub(super) async fn position(
     use windows_sys::Win32::{
         Foundation::HWND,
         UI::WindowsAndMessaging::{
-            CreateWindowExW, DestroyWindow, HWND_TOP, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos,
-            WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+            CreateWindowExW, DestroyWindow, HWND_TOP, SWP_HIDEWINDOW, SWP_NOACTIVATE,
+            SWP_SHOWWINDOW, SetWindowPos, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
         },
     };
     const STATIC: [u16; 7] = [83, 84, 65, 84, 73, 67, 0];
@@ -86,7 +86,12 @@ pub(super) async fn position(
                     rect.y,
                     rect.width,
                     rect.height,
-                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    SWP_NOACTIVATE
+                        | if rect.hidden {
+                            SWP_HIDEWINDOW
+                        } else {
+                            SWP_SHOWWINDOW
+                        },
                 )
             } == 0
             {
@@ -106,3 +111,16 @@ pub(super) async fn position(
         .context("The native video surface was closed")?
         .context("Could not position the native video surface")
 }
+
+#[cfg(windows)]
+pub(super) fn destroy(window: &tauri::WebviewWindow, surface: Surface) {
+    use windows_sys::Win32::{Foundation::HWND, UI::WindowsAndMessaging::DestroyWindow};
+    let handle = surface.handle;
+    let _ = window.run_on_main_thread(move || {
+        // SAFETY: the child window was created by position() on the main UI thread.
+        unsafe { DestroyWindow(handle as HWND) };
+    });
+}
+
+#[cfg(not(windows))]
+pub(super) fn destroy(_window: &tauri::WebviewWindow, _surface: Surface) {}

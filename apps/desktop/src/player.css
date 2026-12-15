@@ -4,7 +4,25 @@
 .player-heading h1 { margin: 0; color: var(--text); font-size: 15px; font-weight: 800; }
 .player-heading p { margin: 0; color: var(--secondary); font-size: 10px; }
 .player-fullscreen { margin-left: auto; }
-.player-viewport { flex: 1; min-height: 1px; position: relative; background: #050709; }
+.player-viewport { flex: 1; min-height: 1px; position: relative; background: #050709; display: flex; align-items: center; justify-content: center; overflow: hidden; }
+.fallback-video { width: 100%; height: 100%; max-width: 100%; max-height: 100%; object-fit: contain; background: #000; display: block; }
+.fallback-audio-stage { display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 24px; color: var(--secondary); text-align: center; }
+.fallback-audio-stage svg { color: var(--mint); }
+.fallback-audio-stage strong { color: var(--text); font-size: 14px; }
+.fallback-audio-stage span { font-size: 12px; }
+.backend-pill {
+  display: inline-flex; align-items: center; gap: 6px; min-height: 27px; padding: 0 9px;
+  border: 1px solid #2b3847; border-radius: 999px; background: #131c27; color: #9cb0c4;
+  font-size: 11px; font-weight: 700; white-space: nowrap;
+}
+.backend-pill.fallback { border-color: #4f462a; background: #221f14; color: #e8cf86; }
+.backend-pill-action {
+  display: inline-flex; align-items: center; gap: 4px; padding: 2px 6px; border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08); color: #f6e7b8; font-size: 10px; font-weight: 780;
+}
+.backend-pill-action:hover:enabled { background: rgba(255, 255, 255, 0.16); }
+.backend-pill-dismiss { display: inline-grid; place-items: center; width: 16px; height: 16px; border-radius: 50%; color: inherit; opacity: .75; }
+.backend-pill-dismiss:hover { opacity: 1; background: rgba(255, 255, 255, 0.1); }
 .player-placeholder { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; color: var(--secondary); text-align: center; padding: 14px; font-size: 13px; }
 .player-placeholder svg { color: var(--mint); }
 .player-error { display: flex; align-items: start; gap: 8px; padding: 6px 17px; color: #f4b6be; background: #35252e; border-top: 1px solid #6a444f; font-size: 12px; }
