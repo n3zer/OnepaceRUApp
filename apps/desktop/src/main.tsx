@@ -3,7 +3,7 @@ import { createRoot } from 'react-dom/client'
 import { Activity, AudioLines, Check, ChevronDown, ChevronRight, CircleAlert, CircleCheck, Clock3, Clapperboard, LayoutDashboard, ListVideo, LoaderCircle, Pause, Play, Plus, RotateCcw, Search, ShieldCheck, X } from 'lucide-react'
 import '@fontsource-variable/manrope'
 import { api, native, subscribe, type Episode, type Job, type QaView, type Selection, type Stage } from './api'
-import { QaDialog, QueueDialog } from './dialogs'
+import { CatalogDialog, QaDialog, QueueDialog } from './dialogs'
 import './styles.css'
 
 const stageOrder: Stage[] = ['download', 'ingest', 'match', 'calibrate', 'build-audio', 'audit', 'upload']
@@ -73,8 +73,14 @@ function App() {
   const [search, setSearch] = useState('')
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
-  const [queueOpen, setQueueOpen] = useState(false)
-  const [inspecting, setInspecting] = useState<{ title: string; data: QaView } | null>(null)
+  const [catalogOpen, setCatalogOpen] = useState(false)
+  const [queueArc, setQueueArc] = useState<string | null>(null)
+  const [syncingCatalog, setSyncingCatalog] = useState(false)
+  const [catalogError, setCatalogError] = useState('')
+  const catalogRevision = useRef(0)
+  const [inspecting, setInspecting] = useState<{ jobId: string; title: string; data: QaView } | null>(null)
+  const inspectingId = useRef<string | null>(null)
+  inspectingId.current = inspecting?.jobId ?? null
   const [busy, setBusy] = useState<Set<string>>(() => new Set())
   const request = useRef(0)
   const episodeById = new Map(catalog.map((episode) => [episode.id, episode]))
@@ -83,7 +89,15 @@ function App() {
     const revision = ++request.current
     try {
       const snapshot = await api.jobs()
-      if (revision === request.current) setJobs(snapshot)
+      if (revision === request.current) {
+        setJobs(snapshot)
+        const openJobId = inspectingId.current
+        if (openJobId) {
+          api.inspect(openJobId).then((fresh) => {
+            setInspecting((current) => current && current.jobId === openJobId ? { ...current, data: fresh } : current)
+          }).catch(() => {})
+        }
+      }
     } catch (cause) {
       if (revision === request.current) setError(cause instanceof Error ? cause.message : String(cause))
     } finally { if (revision === request.current) setLoading(false) }
@@ -94,14 +108,36 @@ function App() {
     let timer: ReturnType<typeof setTimeout> | undefined
     let mounted = true
     const schedule = () => { clearTimeout(timer); timer = setTimeout(() => void refresh(), 90) }
-    api.catalog().then((episodes) => { if (mounted) setCatalog(episodes) }).catch((cause: unknown) => { if (mounted) setError(String(cause)) })
-    subscribe(schedule, (message) => { if (mounted) setError(message) }).then((unsubscribe) => {
-      if (mounted) { stop = unsubscribe; void refresh() } else unsubscribe()
-    }, (cause: unknown) => { if (mounted) { setError(String(cause)); void refresh() } })
+    const readCatalog = async () => {
+      const revision = catalogRevision.current
+      try {
+        const episodes = await api.catalog()
+        if (mounted && revision === catalogRevision.current) setCatalog(episodes)
+      } catch (cause) { if (mounted && revision === catalogRevision.current) setCatalogError(String(cause)) }
+    }
+    subscribe(schedule, (message) => { if (mounted) setError(message) }, (episodes) => {
+      if (mounted) { catalogRevision.current += 1; setCatalog(episodes); setCatalogError('') }
+    }).then((unsubscribe) => {
+      if (mounted) { stop = unsubscribe; void readCatalog(); void refresh() } else unsubscribe()
+    }, (cause: unknown) => { if (mounted) { setError(String(cause)); void readCatalog(); void refresh() } })
     void refresh()
     const interval = native ? setInterval(schedule, 5_000) : undefined
     return () => { mounted = false; request.current += 1; stop?.(); clearTimeout(timer); clearInterval(interval) }
   }, [refresh])
+
+  async function syncCatalog() {
+    setSyncingCatalog(true)
+    setCatalogError('')
+    try {
+      const episodes = await api.syncCatalog()
+      catalogRevision.current += 1
+      setCatalog(episodes)
+      if (!episodes.length) setCatalogError('The catalog source returned no episodes.')
+    } catch (cause) { setCatalogError(cause instanceof Error ? cause.message : String(cause)) }
+    finally { setSyncingCatalog(false) }
+  }
+
+  const catalogSync = { sync: () => void syncCatalog(), syncing: syncingCatalog, syncError: catalogError }
 
   async function action(name: 'pause' | 'retry' | 'inspect' | 'play', job: Job) {
     const id = job.event.job_id
@@ -110,7 +146,7 @@ function App() {
       if (name === 'inspect') {
         const data = await api.inspect(id)
         if (job.error && !data.issues.length) data.issues.push({ stage: job.event.stage, code: 'STAGE_ERROR', message: job.error, timestamp_ms: null })
-        setInspecting({ title: episodeById.get(job.episode_id)?.title ?? 'Inspect QA', data })
+        setInspecting({ jobId: id, title: episodeById.get(job.episode_id)?.title ?? 'Inspect QA', data })
       } else { await api[name](id); await refresh() }
     } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)) }
     finally { setBusy((current) => { const next = new Set(current); next.delete(id); return next }) }
@@ -155,14 +191,14 @@ function App() {
       <a href="#dashboard" className="brand" aria-label="OnePace Sync dashboard"><span className="brand-icon"><AudioLines size={23} strokeWidth={2.4} /></span><span>OnePace <b>Sync</b></span></a>
       <nav aria-label="Workspace" className="sidebar-nav">
         <button type="button" className="nav-link selected" aria-current="page"><LayoutDashboard size={18} /> <span>Dashboard</span></button>
-        <button type="button" className="nav-link" onClick={() => setQueueOpen(true)} aria-label="Episode catalog"><ListVideo size={18} /> <span>Episode catalog</span></button>
+        <button type="button" className="nav-link" onClick={() => setCatalogOpen(true)} aria-label="Episode catalog"><ListVideo size={18} /> <span>Episode catalog</span></button>
       </nav>
       <div className="sidebar-footer" title="Local workspace"><span className="workspace-icon"><Activity size={17} /></span><div><strong>Local workspace</strong><span>OnePace Sync</span></div></div>
     </aside>
     <main id="dashboard" className="workspace">
       <header className="topbar"><div>Workspace <ChevronRight size={13} /> <strong>Dashboard</strong></div><span className="connection"><i />{native ? 'Desktop connected' : 'Preview data'}</span></header>
       <div className="content">
-        <div className="page-title"><div><h1>Sync dashboard</h1><p>Track episode batches and review sync quality.</p></div><button className="primary-button" type="button" onClick={() => setQueueOpen(true)}><Plus size={18} strokeWidth={2.4} />Queue batch</button></div>
+        <div className="page-title"><div><h1>Sync dashboard</h1><p>Track episode batches and review sync quality.</p></div><button className="primary-button" type="button" onClick={() => setQueueArc('')}><Plus size={18} strokeWidth={2.4} />Queue batch</button></div>
 
         {error && <div className="error-banner" role="alert"><CircleAlert size={18} /><span>{error}</span><button type="button" aria-label="Dismiss message" className="icon-button" onClick={() => setError('')}><X size={16} /></button></div>}
 
@@ -181,14 +217,15 @@ function App() {
           <div className="queue-board">
             <div className="queue-toolbar"><div className="filter-tabs" aria-label="Filter job status">{filters.map((item) => <button type="button" key={item} onClick={() => setFilter(item)} aria-pressed={filter === item}>{item}<span>{scoped.filter((job) => matchesFilter(job, item)).length}</span></button>)}</div><label className="job-search"><Search size={15} /><input type="search" aria-label="Search jobs" placeholder="Search jobs" value={search} onChange={(event) => setSearch(event.target.value)} /></label></div>
             <div className="table-scroll"><table><thead><tr><th scope="col">Episode</th><th scope="col">Pipeline stages</th><th scope="col">Status</th><th scope="col">QA score</th><th scope="col" className="actions-heading">Actions</th></tr></thead><tbody>{visible.map((job) => <JobRow key={job.event.job_id} job={job} episode={episodeById.get(job.episode_id)} busy={busy.has(job.event.job_id)} action={(name, selected) => void action(name, selected)} />)}</tbody></table></div>
-            {!visible.length && <div className="queue-empty">{loading ? <LoaderCircle size={24} className="animate-spin" /> : <ListVideo size={26} />}<strong>{loading ? 'Loading jobs…' : jobs.length ? 'No matching jobs' : 'Your queue is empty'}</strong>{!loading && !jobs.length && <button type="button" className="text-button" onClick={() => setQueueOpen(true)}>Browse the episode catalog <ChevronRight size={15} /></button>}</div>}
+            {!visible.length && <div className="queue-empty">{loading ? <LoaderCircle size={24} className="animate-spin" /> : <ListVideo size={26} />}<strong>{loading ? 'Loading jobs…' : jobs.length ? 'No matching jobs' : 'Your queue is empty'}</strong>{!loading && !jobs.length && <button type="button" className="text-button" onClick={() => setCatalogOpen(true)}>Browse the episode catalog <ChevronRight size={15} /></button>}</div>}
             {visible.length > 0 && <div className="queue-footer">Showing {visible.length} of {scoped.length} jobs<span><i /> Stage updates live</span></div>}
           </div>
         </section>
       </div>
     </main>
-    {queueOpen && <QueueDialog episodes={catalog} onQueue={queue} onClose={() => setQueueOpen(false)} />}
-    {inspecting && <QaDialog title={inspecting.title} data={inspecting.data} onClose={() => setInspecting(null)} />}
+    {catalogOpen && <CatalogDialog episodes={catalog} catalogSync={catalogSync} onQueue={(arc) => { setCatalogOpen(false); setQueueArc(arc) }} onClose={() => setCatalogOpen(false)} />}
+    {queueArc !== null && <QueueDialog episodes={catalog} initialArc={queueArc} catalogSync={catalogSync} onQueue={queue} onClose={() => setQueueArc(null)} />}
+    {inspecting && <QaDialog title={inspecting.title} data={inspecting.data} onUpdate={(next) => setInspecting((current) => current ? { ...current, data: next } : null)} onClose={() => setInspecting(null)} />}
   </div>
 }
 

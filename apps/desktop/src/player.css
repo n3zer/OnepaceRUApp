@@ -29,3 +29,67 @@
 .player-selects label { display: flex; flex-direction: column; gap: 3px; color: var(--secondary); font-size: 10px; font-weight: 800; }
 .player-selects select { max-width: 157px; min-height: 29px; padding: 0 7px; border: 1px solid #303d4d; border-radius: 5px; background: #101721; color: var(--text); font-size: 11px; font-weight: 740; }
 .player-selects select:disabled { opacity: .55; }
+
+.player-title-block { min-width: 0; flex: 1; }
+.player-title-block h1, .player-title-block p { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.player-header-actions { display: flex; align-items: center; gap: 8px; margin-left: auto; }
+.player-header-actions .player-fullscreen { margin-left: 0; }
+.compact-btn { min-height: 29px; padding: 0 9px; font-size: 11px; }
+.qa-drawer-toggle {
+  display: inline-flex; align-items: center; gap: 6px; min-height: 29px; padding: 0 10px;
+  border: 1px solid #2e3c4c; border-radius: 6px; background: #151f2b; color: #d5e2ee; font-size: 11px; font-weight: 780;
+}
+.qa-drawer-toggle:hover { border-color: #465d75; }
+.qa-drawer-toggle.active { border-color: #356757; background: #173029; color: var(--mint); }
+.qa-drawer-toggle.has-risks b {
+  display: inline-grid; place-items: center; min-width: 17px; height: 17px; padding: 0 4px;
+  border-radius: 99px; background: #e04f5b; color: #fff; font-size: 10px; font-weight: 850;
+}
+.player-stage { flex: 1; min-height: 1px; display: flex; overflow: hidden; }
+.player-qa-drawer {
+  width: min(440px, 46vw); flex: none; border-left: 1px solid var(--line); background: #121a24;
+  display: flex; flex-direction: column; min-height: 0;
+}
+.player-drawer-head {
+  display: flex; align-items: center; justify-content: space-between; padding: 9px 13px;
+  border-bottom: 1px solid #24303f; font-size: 13px;
+}
+.player-drawer-body { flex: 1; min-height: 0; padding: 11px 12px; display: flex; flex-direction: column; overflow: hidden; }
+
+.player-marker-highlight {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 7px;
+  padding: 6px 10px; border: 1px solid #783844; border-radius: 6px; background: #261921; font-size: 11px;
+}
+.player-marker-highlight code { color: #fff; font-weight: 800; font-variant-numeric: tabular-nums; }
+.player-marker-highlight .seek-note { color: var(--mint); font-weight: 750; font-variant-numeric: tabular-nums; }
+.player-marker-highlight p { margin: 0; flex: 1; min-width: 160px; color: #e8eef4; }
+
+.edl-timeline-row { display: flex; align-items: center; gap: 10px; margin-bottom: 5px; }
+.edl-label { flex: none; min-width: 31px; font-size: 10px; font-weight: 850; letter-spacing: .07em; color: var(--secondary); text-transform: uppercase; }
+.edl-bar {
+  position: relative; flex: 1; height: 14px; border-radius: 4px; background: #1e2733;
+  border: 1px solid #2e3b4b; overflow: visible; cursor: pointer;
+}
+.edl-span { position: absolute; top: 1px; bottom: 1px; border-radius: 2px; transition: filter 120ms ease; }
+.edl-span.match { background: linear-gradient(180deg, #3ad094 0%, #249e6d 100%); }
+.edl-span.gap { background: #556274; }
+.edl-span:hover { filter: brightness(1.16); }
+.edl-playhead {
+  position: absolute; top: -2px; bottom: -2px; width: 2px; transform: translateX(-1px);
+  background: #f4f8fb; box-shadow: 0 0 4px #000c; pointer-events: none; z-index: 2;
+}
+.edl-marker.risky {
+  position: absolute; top: -4px; bottom: -4px; width: 8px; padding: 0; transform: translateX(-50%);
+  border: 1px solid #ffd2d7; border-radius: 3px; background: #f04856; box-shadow: 0 0 8px #f0485699;
+  z-index: 3; transition: transform 120ms ease, background 120ms ease;
+}
+.edl-marker.risky:hover, .edl-marker.risky.selected {
+  transform: translateX(-50%) scale(1.28);
+  background: #ff6472;
+  box-shadow: 0 0 0 2px #ffadb680;
+}
+.edl-legend { flex: none; display: inline-flex; align-items: center; gap: 5px; font-size: 10px; color: var(--secondary); font-weight: 720; }
+.edl-legend i { display: inline-block; width: 7px; height: 7px; border-radius: 2px; margin-left: 3px; }
+.edl-legend .dot-match { background: #31ba82; }
+.edl-legend .dot-gap { background: #5c6a7d; }
+.edl-legend .dot-risky { background: #f04856; }

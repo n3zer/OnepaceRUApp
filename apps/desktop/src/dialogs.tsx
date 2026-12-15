@@ -1,15 +1,18 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
-import { ArrowRight, ListVideo, ShieldAlert, X } from 'lucide-react'
-import type { Episode, QaView, Selection } from './api'
+import { ArrowRight, ListVideo, RotateCw, ShieldAlert, X } from 'lucide-react'
+import { api, type Episode, type QaView, type Selection, type TimelineMarker } from './api'
+import { QaInspector } from './qa-inspector'
 
-function Dialog({ title, onClose, children, icon }: { title: string; onClose: () => void; children: ReactNode; icon: ReactNode }) {
+function Dialog({ title, onClose, children, icon, drawer = false }: {
+  title: string; onClose: () => void; children: ReactNode; icon: ReactNode; drawer?: boolean
+}) {
   const dialog = useRef<HTMLDialogElement>(null)
   useEffect(() => {
     const element = dialog.current
     element?.showModal()
     return () => element?.close()
   }, [])
-  return <dialog ref={dialog} onCancel={(event) => { event.preventDefault(); onClose() }} aria-labelledby="dialog-title" className="dialog">
+  return <dialog ref={dialog} onCancel={(event) => { event.preventDefault(); onClose() }} aria-labelledby="dialog-title" className={drawer ? 'dialog qa-drawer-dialog' : 'dialog'}>
     <div className="dialog-heading">
       <div className="dialog-icon">{icon}</div>
       <h2 id="dialog-title">{title}</h2>
@@ -19,11 +22,48 @@ function Dialog({ title, onClose, children, icon }: { title: string; onClose: ()
   </dialog>
 }
 
-export function QueueDialog({ episodes, onQueue, onClose }: {
-  episodes: Episode[]; onQueue: (selection: Selection, studio: string) => Promise<void>; onClose: () => void
+interface CatalogSync {
+  sync: () => void
+  syncing: boolean
+  syncError: string
+}
+
+function SyncCatalogButton({ sync, syncing }: Omit<CatalogSync, 'syncError'>) {
+  return <button type="button" className="primary-button" onClick={sync} disabled={syncing}>
+    <RotateCw size={16} className={syncing ? 'animate-spin' : undefined} />{syncing ? 'Syncing catalog…' : 'Sync catalog'}
+  </button>
+}
+
+export function CatalogDialog({ episodes, catalogSync, onQueue, onClose }: {
+  episodes: Episode[]; catalogSync: CatalogSync; onQueue: (arc: string) => void; onClose: () => void
 }) {
   const arcs = Array.from(new Set(episodes.map((episode) => episode.arc)))
-  const [arc, setArc] = useState(arcs[0] ?? '')
+  const [selected, setSelected] = useState('')
+  const arc = arcs.includes(selected) ? selected : (arcs[0] ?? '')
+  return <Dialog title="Episode catalog" icon={<ListVideo size={20} />} onClose={onClose}>
+    <div className="catalog-toolbar">
+      {arcs.length ? <div className="dialog-fields"><label>Arc<select value={arc} onChange={(event) => setSelected(event.target.value)}>{arcs.map((name) => <option key={name}>{name}</option>)}</select></label></div> : <p>No episodes in the catalog yet.</p>}
+      <SyncCatalogButton {...catalogSync} />
+    </div>
+    {catalogSync.syncError && <p className="dialog-error" role="alert">{catalogSync.syncError}</p>}
+    {arc && <>
+      <ul className="episode-list catalog-episodes">
+        {episodes.filter((episode) => episode.arc === arc).map((episode) => <li key={episode.id} className="episode-option">
+          <span className="episode-code">EP {String(episode.episode_number).padStart(2, '0')}</span><span>{episode.title}</span>
+        </li>)}
+      </ul>
+      <div className="dialog-footer"><button type="button" className="text-button" onClick={() => onQueue(arc)}>Queue a batch <ArrowRight size={16} /></button></div>
+    </>}
+  </Dialog>
+}
+
+export function QueueDialog({ episodes, initialArc, catalogSync, onQueue, onClose }: {
+  episodes: Episode[]; initialArc?: string; catalogSync: CatalogSync;
+  onQueue: (selection: Selection, studio: string) => Promise<void>; onClose: () => void
+}) {
+  const arcs = Array.from(new Set(episodes.map((episode) => episode.arc)))
+  const [selected, setSelected] = useState(initialArc ?? '')
+  const arc = arcs.includes(selected) ? selected : (arcs[0] ?? '')
   const [studio, setStudio] = useState('AniLibria')
   const [checked, setChecked] = useState<Set<string>>(() => new Set())
   const [entireArc, setEntireArc] = useState(false)
@@ -57,7 +97,7 @@ export function QueueDialog({ episodes, onQueue, onClose }: {
   return <Dialog title="Queue a batch" icon={<ListVideo size={20} />} onClose={onClose}>
     {episodes.length ? <form onSubmit={submit}>
       <div className="grid grid-cols-2 gap-3 dialog-fields">
-        <label>Arc<select value={arc} onChange={(event) => setArc(event.target.value)}>{arcs.map((item) => <option key={item}>{item}</option>)}</select></label>
+        <label>Arc<select value={arc} onChange={(event) => setSelected(event.target.value)}>{arcs.map((item) => <option key={item}>{item}</option>)}</select></label>
         <label>Dub studio<input required list="studios" value={studio} onChange={(event) => setStudio(event.target.value)} /><datalist id="studios"><option value="AniLibria"/><option value="AniDUB"/><option value="Shachiburi"/></datalist></label>
       </div>
       <label className="arc-toggle"><input type="checkbox" checked={entireArc} onChange={(event) => setEntireArc(event.target.checked)} /> Queue the entire arc</label>
@@ -69,25 +109,44 @@ export function QueueDialog({ episodes, onQueue, onClose }: {
       </div>
       {error && <p className="dialog-error" role="alert">{error}</p>}
       <div className="dialog-footer"><span>{count} {count === 1 ? 'episode' : 'episodes'} selected</span><button type="submit" className="primary-button" disabled={busy || count === 0 || !studio.trim()}>{busy ? 'Queueing…' : 'Queue batch'}<ArrowRight size={16} /></button></div>
-    </form> : <div className="dialog-empty">No episodes are available in the workspace catalog. Populate the catalog in <code>onepace.db</code> to create a batch.</div>}
+    </form> : <div className="dialog-empty">
+      <p>Sync the episode catalog to create a batch.</p>
+      <SyncCatalogButton {...catalogSync} />
+      {catalogSync.syncError && <p className="dialog-error" role="alert">{catalogSync.syncError}</p>}
+    </div>}
   </Dialog>
 }
 
-function timecode(ms: number) {
-  const seconds = Math.floor(ms / 1_000)
-  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}.${String(ms % 1_000).padStart(3, '0')}`
-}
+export function QaDialog({
+  title,
+  data,
+  onUpdate,
+  onClose,
+}: {
+  title: string
+  data: QaView
+  onUpdate: (next: QaView) => void
+  onClose: () => void
+}) {
+  const [activeMarkerId, setActiveMarkerId] = useState<string | null>(null)
 
-export function QaDialog({ title, data, onClose }: { title: string; data: QaView; onClose: () => void }) {
-  const { report, issues } = data
-  return <Dialog title={title} icon={<ShieldAlert size={20} />} onClose={onClose}>
-    {report && <dl className="qa-metrics">
-      <div><dt>QA score</dt><dd>{report.quality_score}<small> / 100</small></dd></div>
-      <div><dt>Coverage</dt><dd>{report.qa.coverage_pct.toFixed(1)}%</dd></div>
-      <div><dt>Risky cuts</dt><dd>{report.critical_risky_cuts}</dd></div>
-    </dl>}
-    {issues.length ? <ul className="finding-list">{issues.map((issue, index) => <li key={`${issue.stage}-${issue.code}-${index}`}>
-      <div><strong>{issue.code.replaceAll('_', ' ')}</strong><span>{issue.timestamp_ms == null ? issue.stage : timecode(issue.timestamp_ms)}</span></div><p>{issue.message}</p>
-    </li>)}</ul> : <p className="dialog-empty">{report ? 'No QA findings for this job.' : 'QA findings will appear after auditing.'}</p>}
+  async function handleSelectMarker(marker: TimelineMarker) {
+    setActiveMarkerId(marker.id)
+    try {
+      await api.seekMarker(data.job_id, marker.timestamp_ms, marker.id)
+    } catch {
+      // Non-fatal in preview mode when native player is unavailable.
+    }
+  }
+
+  return <Dialog title={title} icon={<ShieldAlert size={20} />} onClose={onClose} drawer>
+    <QaInspector
+      data={data}
+      activeMarkerId={activeMarkerId}
+      onSelectMarker={(marker) => void handleSelectMarker(marker)}
+      onPlayFinal={() => api.play(data.job_id)}
+      onPlayQaReel={() => api.playQaReel(data.job_id)}
+      onDataChange={onUpdate}
+    />
   </Dialog>
 }

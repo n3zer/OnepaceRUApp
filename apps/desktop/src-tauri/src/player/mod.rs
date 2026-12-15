@@ -17,6 +17,21 @@ const LABEL: &str = "player";
 const MIN_SPEED: f64 = 0.5;
 const MAX_SPEED: f64 = 3.0;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum MediaKind {
+    FinalMkv,
+    QaReel,
+}
+
+#[derive(Clone, Copy)]
+struct ReloadRestore {
+    position: f64,
+    audio_mode: Option<AudioMode>,
+    paused: Option<bool>,
+    speed: Option<f64>,
+}
+
 #[derive(Clone, Default)]
 pub(super) struct Player {
     data: Arc<Mutex<Inner>>,
@@ -25,10 +40,18 @@ pub(super) struct Player {
 
 #[derive(Default)]
 struct Inner {
+    job_id: Option<String>,
+    media_kind: Option<MediaKind>,
+    marker_id: Option<String>,
+    rebuilding: bool,
+    pending_seek: Option<f64>,
+    pending_reload: Option<ReloadRestore>,
     media: Option<(PathBuf, String)>,
     surface: Option<surface::Surface>,
     session: Option<Session>,
 }
+
+pub(super) struct MarkerSeek { pub seconds: f64, pub id: Option<String> }
 
 #[derive(Clone, Copy, Deserialize)]
 pub(super) struct Viewport {
@@ -58,13 +81,54 @@ impl Player {
             .map_err(|_| anyhow::anyhow!("Player state is unavailable"))
     }
 
-    pub async fn open(&self, app: &tauri::AppHandle, path: PathBuf, title: String) -> Result<()> {
+    pub fn is_rebuilding(&self, job_id: &str) -> bool {
+        self.lock()
+            .map(|data| data.rebuilding && data.job_id.as_deref() == Some(job_id))
+            .unwrap_or(false)
+    }
+
+    pub async fn open_media(
+        &self,
+        app: &tauri::AppHandle,
+        job_id: String,
+        kind: MediaKind,
+        path: PathBuf,
+        title: String,
+        seek: Option<MarkerSeek>,
+    ) -> Result<()> {
         let _operation = self.lifecycle.lock().await;
         let existing = app.get_webview_window(LABEL);
+        let seek_seconds = seek.as_ref().map(|marker| marker.seconds);
         {
             let mut player = self.lock()?;
+            let same_file = player
+                .media
+                .as_ref()
+                .is_some_and(|(current, _)| *current == path)
+                && !player.rebuilding;
+            player.job_id = Some(job_id);
+            player.media_kind = Some(kind);
+            player.marker_id = seek.and_then(|marker| marker.id);
+            player.rebuilding = false;
+            player.pending_reload = None;
+
             if let Some(session) = &mut player.session {
-                session.load(&path, &title)?;
+                if same_file && session.loaded {
+                    if let Some(seconds) = seek_seconds {
+                        session.seek_exact(seconds)?;
+                    }
+                } else {
+                    let restore = seek_seconds.map(|position| ReloadRestore {
+                        position,
+                        audio_mode: None,
+                        paused: None,
+                        speed: None,
+                    });
+                    session.load(&path, &title, restore)?;
+                }
+                player.pending_seek = None;
+            } else {
+                player.pending_seek = seek_seconds;
             }
             player.media = Some((path, title));
         }
@@ -75,8 +139,8 @@ impl Player {
         }
         let window = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("player.html".into()))
             .title("OnePace Sync · Player")
-            .inner_size(1080.0, 745.0)
-            .min_inner_size(590.0, 450.0)
+            .inner_size(1160.0, 780.0)
+            .min_inner_size(640.0, 480.0)
             .build()?;
         let player = self.clone();
         let owner = window.clone();
@@ -101,32 +165,114 @@ impl Player {
         Ok(())
     }
 
+    /// Stops playback of `job_id`'s MKV before an audio rebuild so FFmpeg can atomically replace
+    /// `final.mkv` on Windows without sharing-violation errors, capturing state for auto-reload.
+    pub async fn suspend_for_rebuild(&self, job_id: &str) -> Result<()> {
+        let _operation = self.lifecycle.lock().await;
+        let mut player = self.lock()?;
+        if player.job_id.as_deref() != Some(job_id) {
+            return Ok(());
+        }
+        let final_mkv = player.media_kind == Some(MediaKind::FinalMkv);
+        if let Some(session) = &mut player.session {
+            let snapshot = final_mkv.then(|| session.snapshot_restore());
+            session.unload()?;
+            player.pending_reload = snapshot;
+        }
+        player.rebuilding = true;
+        Ok(())
+    }
+
+    /// Reloads the updated `final.mkv` in `libmpv` after an audio rebuild completes, restoring
+    /// playback position, audio mode, speed, and pause state.
+    pub async fn reload_after_rebuild(
+        &self,
+        job_id: &str,
+        final_mkv: Option<(PathBuf, String)>,
+    ) -> Result<bool> {
+        let _operation = self.lifecycle.lock().await;
+        let mut player = self.lock()?;
+        if player.job_id.as_deref() != Some(job_id) {
+            return Ok(false);
+        }
+        let was_rebuilding = player.rebuilding;
+        player.rebuilding = false;
+        let restore = player.pending_reload.take();
+
+        let Some((path, title)) = final_mkv else {
+            return Ok(false);
+        };
+        if !was_rebuilding && player.media_kind != Some(MediaKind::FinalMkv) {
+            return Ok(false);
+        }
+
+        player.media_kind = Some(MediaKind::FinalMkv);
+        player.media = Some((path.clone(), title.clone()));
+        if let Some(session) = &mut player.session {
+            let fallback = restore.or_else(|| session.loaded.then(|| session.snapshot_restore()));
+            session.load(&path, &title, fallback)?;
+            return Ok(true);
+        }
+        player.pending_seek = restore.map(|item| item.position);
+        Ok(false)
+    }
+
     async fn attach(&self, window: &WebviewWindow, rect: Viewport) -> Result<()> {
         require_player(window)?;
         rect.validate()?;
         let _operation = self.lifecycle.lock().await;
-        let (existing, (path, title)) = {
+        let (existing, (path, title), pending_seek, rebuilding) = {
             let data = self.lock()?;
             let path = data.media.clone().context("No playback file selected")?;
-            (data.surface, path)
+            (data.surface, path, data.pending_seek, data.rebuilding)
         };
         let surface = surface::position(window, existing, rect).await?;
         let mut data = self.lock()?;
         data.surface = Some(surface);
         if data.session.is_none() {
             let mut session = Session::new(surface.id())?;
-            session.load(&path, &title)?;
+            if !rebuilding {
+                let restore = pending_seek.map(|position| ReloadRestore {
+                    position,
+                    audio_mode: None,
+                    paused: None,
+                    speed: None,
+                });
+                session.load(&path, &title, restore)?;
+                data.pending_seek = None;
+            }
             data.session = Some(session);
         }
         Ok(())
     }
 
-    fn with_session<T>(&self, run: impl FnOnce(&mut Session) -> Result<T>) -> Result<T> {
+    fn state_snapshot(&self, window: &WebviewWindow) -> Result<PlaybackState> {
         let mut data = self.lock()?;
-        run(data
+        let job_id = data.job_id.clone();
+        let media_kind = data.media_kind;
+        let rebuilding = data.rebuilding;
+        let marker_id = data.marker_id.clone();
+        let session = data
             .session
             .as_mut()
-            .context("The native player has not started")?)
+            .context("The native player has not started")?;
+        session.drain(window)?;
+        session.state(window, job_id, media_kind, rebuilding, marker_id)
+    }
+
+    fn control_snapshot(&self, window: &WebviewWindow, control: Control) -> Result<PlaybackState> {
+        let mut data = self.lock()?;
+        let job_id = data.job_id.clone();
+        let media_kind = data.media_kind;
+        let rebuilding = data.rebuilding;
+        let marker_id = data.marker_id.clone();
+        let session = data
+            .session
+            .as_mut()
+            .context("The native player has not started")?;
+        session.drain(window)?;
+        session.control(control, window)?;
+        session.state(window, job_id, media_kind, rebuilding, marker_id)
     }
 }
 
@@ -148,32 +294,25 @@ pub(super) async fn player_attach(
 }
 
 #[tauri::command]
-pub(super) async fn player_state(
+pub(super) fn player_state(
     window: WebviewWindow,
     player: State<'_, Player>,
 ) -> BridgeResult<PlaybackState> {
     bridge((|| {
         require_player(&window)?;
-        player.with_session(|session| {
-            session.drain(&window)?;
-            session.state(&window)
-        })
+        player.state_snapshot(&window)
     })())
 }
 
 #[tauri::command]
-pub(super) async fn player_control(
+pub(super) fn player_control(
     window: WebviewWindow,
     player: State<'_, Player>,
     control: Control,
 ) -> BridgeResult<PlaybackState> {
     bridge((|| {
         require_player(&window)?;
-        player.with_session(|session| {
-            session.drain(&window)?;
-            session.control(control, &window)?;
-            session.state(&window)
-        })
+        player.control_snapshot(&window, control)
     })())
 }
 
@@ -217,6 +356,10 @@ struct Chapter {
 
 #[derive(Serialize)]
 pub(super) struct PlaybackState {
+    job_id: Option<String>,
+    media_kind: Option<MediaKind>,
+    rebuilding: bool,
+    marker_id: Option<String>,
     title: String,
     embedded: bool,
     loaded: bool,
@@ -253,6 +396,7 @@ struct Session {
     stereo_ab: bool,
     subtitles: Vec<Subtitle>,
     chapters: Vec<Chapter>,
+    pending_restore: Option<ReloadRestore>,
 }
 
 impl Session {
@@ -267,10 +411,32 @@ impl Session {
             stereo_ab: false,
             subtitles: Vec::new(),
             chapters: Vec::new(),
+            pending_restore: None,
         })
     }
 
-    fn load(&mut self, path: &Path, title: &str) -> Result<()> {
+    fn snapshot_restore(&self) -> ReloadRestore {
+        ReloadRestore {
+            position: self.finite("time-pos", 0.0),
+            audio_mode: self.current_audio_mode(),
+            paused: Some(self.mpv.flag("pause")),
+            speed: Some(self.finite("speed", 1.0)),
+        }
+    }
+
+    fn unload(&mut self) -> Result<()> {
+        if self.stereo_ab {
+            let _ = self.mpv.set("lavfi-complex", "");
+        }
+        self.mpv.command(&["stop"])?;
+        self.mpv.updates();
+        self.loaded = false;
+        self.error = None;
+        self.stereo_ab = false;
+        Ok(())
+    }
+
+    fn load(&mut self, path: &Path, title: &str, restore: Option<ReloadRestore>) -> Result<()> {
         let file = path
             .to_str()
             .context("Playback path must be valid Unicode")?;
@@ -290,7 +456,22 @@ impl Session {
         self.stereo_ab = false;
         self.subtitles.clear();
         self.chapters.clear();
+        self.pending_restore = restore;
         Ok(())
+    }
+
+    fn seek_exact(&mut self, seconds: f64) -> Result<()> {
+        if !seconds.is_finite() {
+            return Ok(());
+        }
+        let max_duration = self.finite("duration", 0.0).max(0.0);
+        let clamped = if max_duration > 0.0 {
+            seconds.clamp(0.0, max_duration)
+        } else {
+            seconds.max(0.0)
+        };
+        self.mpv
+            .command(&["seek", &clamped.to_string(), "absolute+exact"])
     }
 
     fn media_loaded(&mut self) {
@@ -372,6 +553,21 @@ impl Session {
             .collect();
         self.loaded = true;
         self.error = None;
+
+        if let Some(restore) = self.pending_restore.take() {
+            if let Some(mode) = restore.audio_mode {
+                let _ = self.select_audio(mode);
+            }
+            if let Some(speed) = restore.speed {
+                let _ = self.speed(speed);
+            }
+            if restore.position > 0.0 {
+                let _ = self.seek_exact(restore.position);
+            }
+            if let Some(paused) = restore.paused {
+                let _ = self.mpv.set("pause", if paused { "yes" } else { "no" });
+            }
+        }
     }
 
     fn drain(&mut self, window: &WebviewWindow) -> Result<()> {
@@ -380,7 +576,7 @@ impl Session {
                 Update::Loaded => self.media_loaded(),
                 Update::Failed(error) => {
                     self.loaded = false;
-                    self.error = Some(format!("libmpv could not play this MKV: {error}"));
+                    self.error = Some(format!("libmpv could not play this media: {error}"));
                 }
                 Update::Shutdown => {
                     self.loaded = false;
@@ -401,9 +597,9 @@ impl Session {
         Ok(())
     }
 
-    fn state(&self, window: &WebviewWindow) -> Result<PlaybackState> {
+    fn current_audio_mode(&self) -> Option<AudioMode> {
         let aid = self.mpv.number::<i64>("aid");
-        let audio_mode = if self.stereo_ab {
+        if self.stereo_ab {
             Some(AudioMode::StereoAb)
         } else if aid.is_some() && aid == self.audio.russian {
             Some(AudioMode::Russian)
@@ -411,8 +607,22 @@ impl Session {
             Some(AudioMode::Japanese)
         } else {
             None
-        };
+        }
+    }
+
+    fn state(
+        &self,
+        window: &WebviewWindow,
+        job_id: Option<String>,
+        media_kind: Option<MediaKind>,
+        rebuilding: bool,
+        marker_id: Option<String>,
+    ) -> Result<PlaybackState> {
         Ok(PlaybackState {
+            job_id,
+            media_kind,
+            rebuilding,
+            marker_id,
             title: self.title.clone(),
             embedded: self.embedded,
             loaded: self.loaded,
@@ -426,7 +636,7 @@ impl Session {
             fullscreen: self.is_fullscreen(window)?,
             russian_available: self.audio.russian.is_some(),
             japanese_available: self.audio.japanese.is_some(),
-            audio_mode,
+            audio_mode: self.current_audio_mode(),
             subtitles: self.subtitles.clone(),
             subtitle: self.mpv.number("sid"),
             chapters: self.chapters.clone(),
@@ -516,7 +726,7 @@ impl Session {
         match control {
             Control::Fullscreen => return self.fullscreen(window, None),
             Control::ExitFullscreen => return self.fullscreen(window, Some(false)),
-            _ => ensure!(self.loaded, "Wait for the MKV to load"),
+            _ => ensure!(self.loaded, "Wait for the media to load"),
         }
         match control {
             Control::TogglePause => {
@@ -527,13 +737,7 @@ impl Session {
                     self.mpv.command(&["cycle", "pause"])
                 }
             }
-            Control::Seek { seconds } if seconds.is_finite() => self.mpv.command(&[
-                "seek",
-                &seconds
-                    .clamp(0.0, self.finite("duration", 0.0).max(0.0))
-                    .to_string(),
-                "absolute+exact",
-            ]),
+            Control::Seek { seconds } if seconds.is_finite() => self.seek_exact(seconds),
             Control::Jump { seconds } if seconds.is_finite() => {
                 self.mpv
                     .command(&["seek", &seconds.clamp(-60.0, 60.0).to_string(), "relative"])

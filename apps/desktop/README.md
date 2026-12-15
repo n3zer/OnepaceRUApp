@@ -4,6 +4,8 @@ Run `npm ci` and then `npm run tauri dev` from this directory. Install FFmpeg an
 
 The app discovers the repository when launched from a directory inside it. Set `ONEPACE_SYNC_HOME` to select a different workspace, or leave it unset to use the application’s local data directory when launched outside the repository. The workspace holds `onepace.db`, `jobs/`, and `sources.json`. Use the existing SQLite episode catalog and identifier for each entry in `sources.json`. Media paths can be absolute or relative to the workspace.
 
+OnePace Sync refreshes `onepace.db` in the background when the desktop app starts. You can also choose **Sync catalog** in **Episode catalog**, or in **Queue a batch** when the catalog is empty. When upstream is unavailable, the app uses `episodes_override.json` from the workspace or the existing catalog in SQLite. Local overrides map One Pace IDs to original episode ranges, for example `{"1122135437-002": "1-3, 19"}`. The numbered catalog currently skips specials with episode number zero.
+
 ```json
 {
   "catalog-episode-id": {
