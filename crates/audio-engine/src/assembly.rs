@@ -37,6 +37,7 @@ const MAX_GAIN_DB: f64 = 18.0;
 const AUTO_ISOLATE_TEMPO: f64 = 1.04;
 const TEMPO_CACHE_DIR: &str = ".tempo-cache";
 const TEMPO_EPSILON: f64 = 1e-4;
+const PREVIEW_MICRO_TEMPO_LIMIT: f64 = 0.04;
 
 #[derive(Debug, Clone)]
 pub struct AssemblyOptions {
@@ -539,6 +540,8 @@ async fn donor_clip<'a>(
             pace,
             frames,
             gain_db,
+            preview_micro_tempo: !measure_loudness
+                && (pace - 1.0).abs() <= PREVIEW_MICRO_TEMPO_LIMIT,
         },
         single_track,
     ))
@@ -626,6 +629,7 @@ struct OwnedClip {
     pace: f64,
     frames: u64,
     gain_db: f64,
+    preview_micro_tempo: bool,
 }
 
 impl OwnedClip {
@@ -637,6 +641,7 @@ impl OwnedClip {
             pace: clip.pace,
             frames: clip.frames,
             gain_db: clip.gain_db,
+            preview_micro_tempo: clip.preview_micro_tempo,
         }
     }
 
@@ -648,6 +653,7 @@ impl OwnedClip {
             pace: self.pace,
             frames: self.frames,
             gain_db: self.gain_db,
+            preview_micro_tempo: self.preview_micro_tempo,
         }
     }
 }
@@ -702,6 +708,7 @@ async fn render_pcm_for_spans(
             pace: 1.0,
             frames,
             gain_db: (reference_gain_db + gap_trim_db).clamp(-MAX_GAIN_DB, MAX_GAIN_DB),
+            preview_micro_tempo: false,
         };
         let mut clip = bed.clone();
         let mut separate = false;
@@ -1032,6 +1039,7 @@ struct Clip<'a> {
     pace: f64,
     frames: u64,
     gain_db: f64,
+    preview_micro_tempo: bool,
 }
 
 fn slice_rms_f32(samples: &[f32]) -> f32 {
@@ -1082,6 +1090,9 @@ fn tempo_cache_path(job_dir: &Path, clip: &Clip<'_>) -> Option<PathBuf> {
         clip.pace.to_bits(),
     )
         .hash(&mut hasher);
+    if clip.preview_micro_tempo {
+        "preview-micro-tempo-atempo".hash(&mut hasher);
+    }
     Some(
         job_dir
             .join(TEMPO_CACHE_DIR)
@@ -1134,7 +1145,10 @@ async fn extract_pcm(
 
     let start = clip.start_ms / 1000.0;
     let duration = clip.frames as f64 / 48_000.0;
-    let use_rubberband = media::supports_librubberband(&options.ffmpeg).await;
+    // On a short, trimmed stereo window near unity, Rubber Band can turn a
+    // steady tone into phase modulation. Use WSOLA for those preview windows.
+    let use_rubberband =
+        !clip.preview_micro_tempo && media::supports_librubberband(&options.ffmpeg).await;
     let tempo = tempo_filters(clip.pace, use_rubberband);
     let end = start + (duration + 0.15) * clip.pace;
     let filter = format!(

@@ -38,6 +38,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphic
 libc = "0.2"
 
 [features]
+vulkan = ["audio-engine/vulkan"]
 custom-protocol = ["tauri/custom-protocol"]
 
 [profile.release]

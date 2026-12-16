@@ -79,3 +79,30 @@
   font-variant-numeric: tabular-nums; box-shadow: 0 4px 12px #0009;
 }
 .tl-drag-badge.warn { border-color: #c98a22; background: #2c210b; color: #ffd47a; }
+.tl-progress-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 18px;
+  padding: 4px 12px;
+  flex-shrink: 0;
+}
+
+.tl-progress {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.tl-progress label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.tl-progress progress {
+  width: 100px;
+  height: 6px;
+  accent-color: #75e2be;
+}

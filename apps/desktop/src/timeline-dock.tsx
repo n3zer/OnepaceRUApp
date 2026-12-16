@@ -1,6 +1,7 @@
-import { invoke } from '@tauri-apps/api/core'
+import { invoke, isTauri } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { CheckCheck, Headphones, LoaderCircle, Redo2, RotateCcw, Save, Scissors, Undo2, X, ZoomIn, ZoomOut } from 'lucide-react'
+import { CheckCheck, Headphones, Redo2, RotateCcw, Save, Scissors, Undo2, X, ZoomIn, ZoomOut } from 'lucide-react'
 import {
   api,
   onTimelineTranscriptionProgress,
@@ -63,6 +64,37 @@ const FLAG_CODES = new Set(['RISKY_CUT', 'SPEECH_ENERGY_AT_CUT', 'SUBTITLE_COLLI
 export type PreviewSource = 'edited' | 'original' | 'jp'
 export type TimelineMode = 'final' | 'preview' | 'other'
 
+export interface LiveCut {
+  original_ms: number
+  issue?: { code: string; reason: string }
+}
+
+function cutPairs(segments: EdlSegment[]) {
+  return segments.flatMap((left, index): [EdlSegment, EdlSegment][] => {
+    const right = segments[index + 1]
+    return right && left.dst_end_ms === right.dst_start_ms && (left.kind === 'Match' || right.kind === 'Match')
+      ? [[left, right]] : []
+  })
+}
+
+function audioSignature(segments: EdlSegment[]) {
+  return JSON.stringify(segments.map(({ text: _text, ...segment }) => segment))
+}
+
+interface TimelineProgress {
+  job_id: string
+  operation: 'load' | 'preview' | 'export'
+  percent: number
+  label: string
+  provider: string
+}
+
+type MultiresolutionWaveform = PlayerTimelineData['waveform'] & {
+  overview_bucket_ms?: number
+  jp_overview?: number[]
+  ru_overview?: number[]
+}
+
 export interface TimelineDockProps {
   jobId: string
   open: boolean
@@ -75,7 +107,12 @@ export interface TimelineDockProps {
   onClose: () => void
   onSeek: (ms: number) => void
   onMarkerSeek: (marker: TimelineMarker) => void
-  onPreviewed: (view: PreviewSliceView) => void
+  onPreview: (key: string, render: () => Promise<PreviewSliceView>, isCurrent: () => boolean, seek: boolean) => Promise<void>
+  onLiveCuts: (cuts: LiveCut[] | null) => void
+  auditionActive: boolean
+  loopAudition: boolean
+  onToggleLoop: () => void
+  onStopAudition: () => void
   onBackToFinal: () => void
   onRebuilt: (view: QaView) => void
   onError: (message: string) => void
@@ -184,6 +221,30 @@ function drawPeaks(
   }
 }
 
+function waveformLevel(waveform: MultiresolutionWaveform, language: 'jp' | 'ru', pxPerMs: number) {
+  const overview = waveform.overview_bucket_ms ?? 0
+  const peaks = language === 'jp' ? waveform.jp_overview : waveform.ru_overview
+  return overview > 0 && overview * pxPerMs <= 1 && peaks?.length
+    ? [peaks, overview] as const
+    : [waveform[language], waveform.bucket_ms] as const
+}
+
+function TimelineProgressBar({ label, percent, provider, elapsed }: {
+  label: string
+  percent: number
+  provider?: string
+  elapsed: number
+}) {
+  const value = Math.round(clamp(percent, 0, 100))
+  return <div className="tl-progress">
+    <label>
+      <span>{label}</span>
+      <progress max={100} value={value} />
+    </label>
+    <span>{value}% · {formatClock(Math.max(0, elapsed), false)}{provider ? ` · ${provider}` : ''}</span>
+  </div>
+}
+
 const ClipWaveform = memo(function ClipWaveform({ seg, donor, startMs, endMs, pxPerMs, laneHeight }: {
   seg: MatchSegment
   donor: DonorAudio
@@ -225,7 +286,7 @@ function overlappingSubtitle(subtitles: SubtitleEvent[], start: number, end: num
 export function TimelineDock(props: TimelineDockProps) {
   const {
     jobId, open, mode, positionMs, paused, rebuilding, selectedMarkerId, reloadToken,
-    onClose, onSeek, onMarkerSeek, onPreviewed, onBackToFinal, onRebuilt, onError,
+    onClose, onSeek, onMarkerSeek, onPreview, onLiveCuts, onBackToFinal, onRebuilt, onError,
   } = props
 
   const scrollRef = useRef<HTMLDivElement>(null)
@@ -255,7 +316,12 @@ export function TimelineDock(props: TimelineDockProps) {
   } | null>(null)
   const auditionTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const previewBusy = useRef(false)
-  const previewPending = useRef<{ centerMs: number; source: PreviewSource } | null>(null)
+  const previewPending = useRef<{ centerMs: number; source: PreviewSource; seek: boolean; revision: number } | null>(null)
+  const previewRevision = useRef(0)
+  const automaticWindow = useRef<number | null>(null)
+  const manualAudition = useRef(false)
+  const isOpen = useRef(open)
+  isOpen.current = open
   const lastCenter = useRef(0)
   const historyRef = useRef<EditHistory>(emptyHistory())
   const sliderOriginRef = useRef<EdlSegment[] | null>(null)
@@ -265,6 +331,8 @@ export function TimelineDock(props: TimelineDockProps) {
   const [dragBadge, setDragBadge] = useState<{ text: string; warn: boolean; x: number; y: number } | null>(null)
   const [laneHeight, setLaneHeight] = useState(DEFAULT_LANE_H)
   const [data, setData] = useState<PlayerTimelineData | null>(null)
+  const [liveCuts, setLiveCuts] = useState<LiveCut[]>([])
+  const [auditing, setAuditing] = useState(false)
   const [items, setItems] = useState<Item[]>([])
   const [historyCounts, setHistoryCounts] = useState({ undo: 0, redo: 0 })
   const [originalJson, setOriginalJson] = useState('[]')
@@ -278,11 +346,36 @@ export function TimelineDock(props: TimelineDockProps) {
   const [source, setSource] = useState<PreviewSource>('edited')
   const [previewing, setPreviewing] = useState(false)
   const [saving, setSaving] = useState(false)
+  const [progress, setProgress] = useState<Partial<Record<TimelineProgress['operation'], TimelineProgress>>>({})
+  const [clock, setClock] = useState(Date.now)
+  const started = useRef({ load: 0, preview: 0, export: 0, transcription: 0, audit: 0 })
   const [transcriptionProgress, setTranscriptionProgress] = useState<number | null>(null)
   const [transcriptionReload, setTranscriptionReload] = useState(0)
   const activeJob = useRef(jobId)
   activeJob.current = jobId
   const transcribing = transcriptionProgress !== null
+
+  useEffect(() => {
+    if (!isTauri()) return
+    let disposed = false
+    const subscriptions = [
+      listen<TimelineProgress>('timeline-progress', ({ payload }) => {
+        if (!disposed && payload.job_id === jobId) setProgress((current) => ({ ...current, [payload.operation]: payload }))
+      }),
+    ]
+    subscriptions.forEach((subscription) => void subscription.catch(() => {}))
+    return () => {
+      disposed = true
+      subscriptions.forEach((subscription) => void subscription.then((stop) => stop()).catch(() => {}))
+    }
+  }, [jobId])
+
+  useEffect(() => {
+    if (!loading && !previewing && !saving && !rebuilding && !transcribing && !auditing) return
+    setClock(Date.now())
+    const timer = setInterval(() => setClock(Date.now()), 250)
+    return () => clearInterval(timer)
+  }, [loading, previewing, saving, rebuilding, transcribing, auditing])
 
   ppmRef.current = pxPerMs
   const durationMs = data?.duration_ms ?? 0
@@ -290,6 +383,12 @@ export function TimelineDock(props: TimelineDockProps) {
     const drag = dragRef.current
     return draggingClip && drag ? drag.wasDirty || items !== drag.origin : JSON.stringify(toSegments(items)) !== originalJson
   }, [draggingClip, items, originalJson])
+  const changedAudio = useMemo(() => {
+    if (!dirty || draggingClip) return []
+    const previous = new Map(originalSegments.current.map((seg) => [audioSignature([seg]), seg]))
+    const modified = toSegments(items).filter((seg) => !previous.delete(audioSignature([seg])))
+    return [...modified, ...previous.values()]
+  }, [dirty, draggingClip, items, originalJson])
   const subtitles = data?.subtitles
   const markers = data?.markers
 
@@ -309,6 +408,8 @@ export function TimelineDock(props: TimelineDockProps) {
 
   useEffect(() => {
     let cancelled = false
+    started.current.load = Date.now()
+    setProgress((current) => ({ ...current, load: undefined }))
     setLoading(true)
     api.getTimelineData(jobId)
       .then((loaded) => {
@@ -326,6 +427,54 @@ export function TimelineDock(props: TimelineDockProps) {
       .finally(() => { if (!cancelled) setLoading(false) })
     return () => { cancelled = true }
   }, [jobId, reloadToken, transcriptionReload, onError, setLive, syncHistory])
+
+  const inspectedCuts = useRef(new Map<string, LiveCut[]>())
+  useEffect(() => {
+    inspectedCuts.current.clear()
+    setLiveCuts([])
+    onLiveCuts(null)
+  }, [jobId, reloadToken, transcriptionReload, onLiveCuts])
+
+  useEffect(() => {
+    if (draggingClip || loading || !open || !isTauri()) return
+    const original = new Set(cutPairs(originalSegments.current).map(audioSignature))
+    const changed = cutPairs(toSegments(items)).filter((pair) => !original.has(audioSignature(pair)))
+    if (!changed.length) {
+      setAuditing(false)
+      setLiveCuts([])
+      onLiveCuts(null)
+      return
+    }
+    let current = true
+    const cache = inspectedCuts.current
+    const fresh = changed.filter((pair) => !cache.has(audioSignature(pair)))
+    const publish = () => {
+      const cuts = changed.flatMap((pair) => cache.get(audioSignature(pair)) ?? [])
+      setLiveCuts(cuts)
+      onLiveCuts(cuts)
+    }
+    publish()
+    if (!fresh.length) {
+      setAuditing(false)
+      return
+    }
+    const timer = setTimeout(async () => {
+      started.current.audit = Date.now()
+      setAuditing(true)
+      try {
+        const assessments = await invoke<LiveCut[][]>('audit_timeline_cuts', { jobId, cuts: fresh })
+        if (!current) return
+        fresh.forEach((pair, index) => cache.set(audioSignature(pair), assessments[index] ?? []))
+        publish()
+        while (cache.size > 512) cache.delete(cache.keys().next().value!)
+      } catch (cause) {
+        if (current) onError(String(cause))
+      } finally {
+        if (current) setAuditing(false)
+      }
+    }, AUDITION_DEBOUNCE_MS)
+    return () => { current = false; clearTimeout(timer); setAuditing(false) }
+  }, [draggingClip, items, jobId, loading, onError, onLiveCuts, open])
 
   useEffect(() => {
     const node = scrollRef.current
@@ -402,14 +551,14 @@ export function TimelineDock(props: TimelineDockProps) {
 
   useEffect(() => {
     if (!open || !data) return
-    const bucket = data.waveform.bucket_ms
-    drawPeaks(jpCanvas.current, data.waveform.jp, bucket, scrollLeft, visibleWidth, laneHeight, pxPerMs, 'rgba(120, 170, 255, 0.85)')
+    const [peaks, bucket] = waveformLevel(data.waveform, 'jp', pxPerMs)
+    drawPeaks(jpCanvas.current, peaks, bucket, scrollLeft, visibleWidth, laneHeight, pxPerMs, 'rgba(120, 170, 255, 0.85)')
   }, [open, data, scrollLeft, visibleWidth, laneHeight, pxPerMs])
 
   useEffect(() => {
     if (!open || !data) return
-    const bucket = data.waveform.bucket_ms
-    drawPeaks(ruCanvas.current, data.waveform.ru, bucket, scrollLeft, visibleWidth, laneHeight, pxPerMs, 'rgba(117, 226, 190, 0.45)')
+    const [peaks, bucket] = waveformLevel(data.waveform, 'ru', pxPerMs)
+    drawPeaks(ruCanvas.current, peaks, bucket, scrollLeft, visibleWidth, laneHeight, pxPerMs, 'rgba(117, 226, 190, 0.45)')
     const ruContext = ruCanvas.current?.getContext('2d')
     for (const { seg } of visibleItems) {
       if (seg.kind === 'Match' && trackOf(seg) === 0 && data.donor_audio[seg.donor_file]?.peaks.length) {
@@ -428,8 +577,9 @@ export function TimelineDock(props: TimelineDockProps) {
     }
   }, [open, paused, mode, positionMs, pxPerMs, visibleWidth])
 
-  const runPreview = useCallback(async (centerMs: number, chosen: PreviewSource) => {
-    previewPending.current = { centerMs, source: chosen }
+  const runPreview = useCallback(async (centerMs: number, chosen: PreviewSource, seek = false) => {
+    if (!isOpen.current) return
+    previewPending.current = { centerMs, source: chosen, seek, revision: ++previewRevision.current }
     if (previewBusy.current) return
     previewBusy.current = true
     setPreviewing(true)
@@ -437,29 +587,72 @@ export function TimelineDock(props: TimelineDockProps) {
       while (previewPending.current) {
         const job = previewPending.current
         previewPending.current = null
+        started.current.preview = Date.now()
+        setProgress((current) => ({ ...current, preview: undefined }))
         const total = data?.duration_ms ?? 0
         const segments: EdlSegment[] = job.source === 'edited'
           ? toSegments(itemsRef.current)
           : job.source === 'original'
             ? originalSegments.current
             : [{ kind: 'Gap', dst_start_ms: 0, dst_end_ms: Math.max(1, total), tempo_factor: 1, text: null, isolate_vocals: false, ducking_db: DEFAULT_DUCKING_DB }]
-        onPreviewed(await api.previewEdlEdit(jobId, job.centerMs, segments))
+        try {
+          const end = segments.reduce((max, segment) => Math.max(max, segment.dst_end_ms), 0) || total
+          const start = clamp(job.centerMs - 4_000, 0, Math.max(0, end - 8_000))
+          const nearby = segments.filter((seg) => seg.dst_start_ms < start + 8_000 &&
+            seg.dst_end_ms + (seg.l_cut_tail_ms ?? 0) > start)
+          const layered = segments.some((seg) => seg.track || seg.fade_in_ms || seg.fade_out_ms || seg.l_cut_tail_ms)
+          const key = `${end}|${start}|${Boolean(layered)}|${audioSignature(nearby)}`
+          await onPreview(key, () => api.previewEdlEdit(jobId, job.centerMs, segments),
+            () => isOpen.current && job.revision === previewRevision.current, job.seek)
+        } catch (cause) {
+          if (isOpen.current && job.revision === previewRevision.current) onError(String(cause))
+        }
       }
-    } catch (cause) {
-      onError(String(cause))
     } finally {
       previewBusy.current = false
       setPreviewing(false)
     }
-  }, [data?.duration_ms, jobId, onError, onPreviewed])
+  }, [data?.duration_ms, jobId, onError, onPreview])
 
   const scheduleAudition = useCallback((centerMs: number, chosen: PreviewSource = 'edited') => {
     lastCenter.current = centerMs
+    manualAudition.current = false
+    automaticWindow.current = null
+    previewRevision.current += 1
+    previewPending.current = null
     clearTimeout(auditionTimer.current)
-    auditionTimer.current = setTimeout(() => void runPreview(centerMs, chosen), AUDITION_DEBOUNCE_MS)
+    auditionTimer.current = setTimeout(() => {
+      auditionTimer.current = undefined
+      void runPreview(centerMs, chosen)
+    }, AUDITION_DEBOUNCE_MS)
   }, [runPreview])
 
-  useEffect(() => () => clearTimeout(auditionTimer.current), [])
+  useEffect(() => {
+    if (open) return
+    clearTimeout(auditionTimer.current)
+    auditionTimer.current = undefined
+    previewRevision.current += 1
+    previewPending.current = null
+  }, [open])
+  useEffect(() => () => {
+    isOpen.current = false
+    clearTimeout(auditionTimer.current)
+    previewPending.current = null
+  }, [])
+
+  useEffect(() => {
+    // Keep edited regions audible when the playhead returns to them. Windows overlap so
+    // the next render can start while the current buffer still covers the playhead.
+    if (!open || paused || rebuilding || saving || draggingClip || source !== 'edited'
+        || mode !== 'final' || manualAudition.current || previewBusy.current || auditionTimer.current) return
+    const center = Math.floor(positionMs / 4_000) * 4_000 + 3_000
+    if (automaticWindow.current === center) return
+    const nearby = changedAudio.some((seg) =>
+      seg.dst_start_ms <= positionMs + 1_000 && seg.dst_end_ms + (seg.l_cut_tail_ms ?? 0) > positionMs)
+    if (!nearby) return
+    automaticWindow.current = center
+    void runPreview(center, 'edited')
+  }, [changedAudio, draggingClip, mode, open, paused, positionMs, rebuilding, runPreview, saving, source])
 
   const selectedItem = items.find((item) => item.uid === selected) ?? null
 
@@ -503,14 +696,15 @@ export function TimelineDock(props: TimelineDockProps) {
 
   const handleUndo = useCallback(() => {
     if (rebuilding || saving || transcribing) return
-    const current = toSegments(itemsRef.current)
+    const previous = itemsRef.current
+    const current = toSegments(previous)
     const res = undoHistory(historyRef.current, current)
     if (!res) return
     syncHistory(res.history)
     const nextItems = toItems(res.segments)
     setLive(nextItems)
     setSelected((prevUid) => {
-      const prevSeg = itemsRef.current.find((item) => item.uid === prevUid)?.seg
+      const prevSeg = previous.find((item) => item.uid === prevUid)?.seg
       const hit = prevSeg
         ? nextItems.find((item) => item.seg.dst_start_ms <= prevSeg.dst_start_ms && prevSeg.dst_start_ms < item.seg.dst_end_ms && trackOf(item.seg) === trackOf(prevSeg))
         : null
@@ -523,12 +717,19 @@ export function TimelineDock(props: TimelineDockProps) {
 
   const handleRedo = useCallback(() => {
     if (rebuilding || saving || transcribing) return
-    const current = toSegments(itemsRef.current)
+    const previous = itemsRef.current
+    const current = toSegments(previous)
     const res = redoHistory(historyRef.current, current)
     if (!res) return
     syncHistory(res.history)
     const nextItems = toItems(res.segments)
     setLive(nextItems)
+    setSelected((prevUid) => {
+      const prevSeg = previous.find((item) => item.uid === prevUid)?.seg
+      return prevSeg ? nextItems.find(({ seg }) =>
+        seg.dst_start_ms <= prevSeg.dst_start_ms && prevSeg.dst_start_ms < seg.dst_end_ms
+        && trackOf(seg) === trackOf(prevSeg))?.uid ?? null : null
+    })
     setEditing(null)
     setSource('edited')
     scheduleAudition(mode === 'other' ? lastCenter.current : Math.round(positionMs))
@@ -697,13 +898,16 @@ export function TimelineDock(props: TimelineDockProps) {
 
   const audition = (chosen: PreviewSource) => {
     clearTimeout(auditionTimer.current)
+    auditionTimer.current = undefined
+    manualAudition.current = true
     const center = selectedItem ? centerOf(selectedItem.seg) : mode === 'other' ? lastCenter.current : Math.round(positionMs)
     lastCenter.current = center
-    void runPreview(center, chosen)
+    void runPreview(center, chosen, true)
   }
 
   const transcribe = async (scope: 'range' | 'full') => {
     setEditing(null)
+    started.current.transcription = Date.now()
     setTranscriptionProgress(0)
     let stop: (() => void) | undefined
     try {
@@ -732,6 +936,9 @@ export function TimelineDock(props: TimelineDockProps) {
   useEffect(() => setTranscriptionProgress(null), [jobId])
 
   const save = async (approve: boolean) => {
+    started.current.export = Date.now()
+    setProgress((current) => ({ ...current, export: undefined }))
+    props.onStopAudition()
     setSaving(true)
     try {
       const segments = toSegments(itemsRef.current)
@@ -862,7 +1069,6 @@ export function TimelineDock(props: TimelineDockProps) {
       <div className="tl-resize" onPointerDown={startResize} title="Drag to resize" />
       <header className="tl-header">
         <strong>Timeline</strong>
-        {loading && <LoaderCircle size={14} className="animate-spin" />}
         {dirty && <span className="tl-dirty">Unsaved edits</span>}
         <span className="tl-header-hint">Drag edge: Trim/Extend · Ctrl+Drag: Speed · C/Ctrl+B: Split · Ctrl+Z/Y: Undo/Redo</span>
         <div className="tl-header-actions">
@@ -887,18 +1093,28 @@ export function TimelineDock(props: TimelineDockProps) {
             <option value="range">Around Playhead</option>
             <option value="full">Full Episode</option>
           </select>
-          {transcribing && <span role="status">Transcribing {transcriptionProgress}%</span>}
           <select className="tl-select" aria-label="Preview source" value={source} onChange={(event) => { const next = event.currentTarget.value as PreviewSource; setSource(next); audition(next) }}>
             <option value="edited">Edited RU</option>
             <option value="original">Original RU</option>
             <option value="jp">JP Reference</option>
           </select>
-          <button type="button" className="tl-btn" disabled={previewing || !data || rebuilding} onClick={(event) => { event.currentTarget.blur(); audition(source) }} title="Render and audition an 8 second snippet, then press Space">
-            {previewing ? <LoaderCircle size={14} className="animate-spin" /> : <Headphones size={14} />} Preview Edit
+          <button type="button" className="tl-btn" disabled={!data || rebuilding || mode === 'other'} onClick={(event) => { event.currentTarget.blur(); audition(source) }} title="Audition eight seconds of edited audio with the video">
+            <Headphones size={14} /> Preview Edit
           </button>
+          {props.auditionActive && <>
+            <button type="button" className="tl-btn" aria-pressed={props.loopAudition} onClick={props.onToggleLoop}>Loop preview</button>
+            <button type="button" className="tl-btn" onClick={() => {
+              manualAudition.current = true
+              previewRevision.current += 1
+              previewPending.current = null
+              clearTimeout(auditionTimer.current)
+              auditionTimer.current = undefined
+              props.onStopAudition()
+            }}>End preview</button>
+          </>}
           {mode === 'preview' && <button type="button" className="tl-btn" onClick={onBackToFinal}>Back to Final MKV</button>}
           <button type="button" className="tl-btn primary" disabled={!dirty || saving || rebuilding || transcribing} onClick={(event) => { event.currentTarget.blur(); void save(false) }}>
-            {saving ? <LoaderCircle size={14} className="animate-spin" /> : <Save size={14} />} Save &amp; Rebuild MKV
+            <Save size={14} /> Save &amp; Rebuild MKV
           </button>
           <button type="button" className="tl-btn primary" disabled={!dirty || saving || rebuilding || transcribing} onClick={(event) => { event.currentTarget.blur(); void save(true) }}>
             <CheckCheck size={14} /> Save, Rebuild &amp; Approve
@@ -906,6 +1122,13 @@ export function TimelineDock(props: TimelineDockProps) {
           <button type="button" className="tl-btn" aria-label="Close timeline" onClick={onClose}><X size={14} /></button>
         </div>
       </header>
+      {(loading || previewing || saving || rebuilding || transcribing || auditing) && <div className="tl-progress-row">
+        {loading && <TimelineProgressBar label={progress.load?.label ?? 'Reading timeline'} percent={progress.load?.percent ?? 0} provider="CPU" elapsed={clock - started.current.load} />}
+        {previewing && <TimelineProgressBar label={progress.preview?.label ?? 'Preparing edited audio'} percent={progress.preview?.percent ?? 0} provider={progress.preview?.provider ?? 'CPU'} elapsed={clock - started.current.preview} />}
+        {transcribing && <TimelineProgressBar label="Transcribing phrases" percent={transcriptionProgress ?? 0} elapsed={clock - started.current.transcription} />}
+        {auditing && <TimelineProgressBar label="Auditing changed cuts" percent={0} provider="CPU" elapsed={clock - started.current.audit} />}
+        {(saving || rebuilding) && <TimelineProgressBar label={progress.export?.label ?? 'Preparing export'} percent={progress.export?.percent ?? 0} provider={progress.export?.provider ?? 'CPU'} elapsed={started.current.export ? clock - started.current.export : 0} />}
+      </div>}
 
       <div className="tl-scroll" ref={scrollRef} onScroll={(event) => queueScroll(event.currentTarget.scrollLeft)}>
         <div className="tl-content" style={{ width: contentWidth }} onPointerMove={moveDrag} onPointerUp={endDrag}
@@ -1005,7 +1228,7 @@ ${caption(seg)}`}
 
           <div className="tl-row" style={{ height: QA_H }}>
             <div className="tl-label">QA</div>
-            {visibleMarkers.map((marker) => (
+            {visibleMarkers.filter((marker) => !liveCuts.some((cut) => cut.original_ms === marker.timestamp_ms)).map((marker) => (
               <button
                 key={marker.id}
                 type="button"
@@ -1014,6 +1237,16 @@ ${caption(seg)}`}
                 title={`${marker.code} \u00b7 ${formatClock(marker.timestamp_ms, true)}\n${marker.message}`}
                 onClick={() => onMarker(marker)}
               >{marker.code === 'Gap' ? 'G' : marker.code === 'SUBTITLE_COLLISION' ? 'S' : 'R'}</button>
+            ))}
+            {liveCuts.filter((cut) => cut.original_ms >= renderStart && cut.original_ms <= renderEnd).map((cut, index) => (
+              <button
+                key={`${cut.original_ms}-${index}`}
+                type="button"
+                className={`tl-flag ${cut.issue ? 'risky' : 'gap'}`}
+                style={{ left: left(cut.original_ms) }}
+                title={cut.issue?.reason.replaceAll('_', ' ') ?? 'Edited cut passed the boundary audit'}
+                onClick={() => onSeek(cut.original_ms)}
+              >{cut.issue ? 'R' : 'G'}</button>
             ))}
           </div>
 

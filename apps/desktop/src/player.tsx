@@ -1,11 +1,12 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { convertFileSrc, invoke, isTauri } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { AudioLines, CircleAlert, Film, FolderOpen, Layers, LoaderCircle, Maximize2, Minimize2, Pause, Play, RotateCcw, RotateCw, Scissors, ShieldAlert, Volume2, VolumeX, X } from 'lucide-react'
 import '@fontsource-variable/manrope'
 import { api, type HighlightMarkerEvent, type MediaKind, type PreviewSliceView, type QaView, type TimelineMarker } from './api'
-import { TimelineDock, type TimelineMode } from './timeline-dock'
+import { TimelineDock, type LiveCut, type TimelineMode } from './timeline-dock'
+import { TimelineAudio } from './timeline-audio'
 import { donorLabel } from './timeline-model'
 import { formatTimecodeMs, QaInspector } from './qa-inspector'
 import './styles.css'
@@ -33,6 +34,7 @@ interface PlaybackState {
   position: number
   duration: number
   paused: boolean
+  seeking?: boolean
   muted: boolean
   volume: number
   speed: number
@@ -91,6 +93,15 @@ function Player() {
   const audioRef = useRef<HTMLAudioElement>(null)
   const dragging = useRef(false)
   const revision = useRef(0)
+  const nativeClock = useRef<{ state: PlaybackState; at: number } | null>(null)
+  const timelineAudio = useRef<TimelineAudio | null>(null)
+  const auditionRequest = useRef(0)
+  const fallbackAuditionMute = useRef<{ element: HTMLMediaElement; muted: boolean } | null>(null)
+  const [audition, setAudition] = useState<{ view: PreviewSliceView; buffer: AudioBuffer } | null>(null)
+  const auditionCache = useRef(new Map<string, { view: PreviewSliceView; buffer: AudioBuffer }>())
+  const [liveCuts, setLiveCuts] = useState<LiveCut[] | null>(null)
+  const [loopAudition, setLoopAudition] = useState(false)
+  const nativeMuteQueue = useRef(Promise.resolve())
   const qaRequest = useRef(0)
   const fallbackRequest = useRef(0)
   const fallbackRestoreRef = useRef<{
@@ -153,7 +164,8 @@ function Player() {
       position: pos,
       duration: dur,
       paused: el ? el.paused : true,
-      muted: el ? el.muted : false,
+      muted: fallbackAuditionMute.current?.element === el
+        ? fallbackAuditionMute.current?.muted ?? false : el?.muted ?? false,
       volume: el ? Math.round(el.volume * 100) : 100,
       speed: el ? el.playbackRate : 1,
       fullscreen: Boolean(document.fullscreenElement),
@@ -178,7 +190,8 @@ function Player() {
           paused: el.paused,
           speed: el.playbackRate || 1,
           volume: el.volume ?? 1,
-          muted: el.muted,
+          muted: fallbackAuditionMute.current?.element === el
+            ? fallbackAuditionMute.current.muted : el.muted,
         }
       }
     } else {
@@ -286,7 +299,7 @@ function Player() {
         void loadQa(event.payload.job_id)
       }))
     }
-    void register()
+    void register().finally(() => { if (!mounted) stops.splice(0).forEach((stop) => stop()) })
     return () => { mounted = false; stops.forEach((stop) => stop()) }
   }, [activeJobId, activeMediaElement, isFallback, loadFallbackMedia, loadQa, syncFallbackState])
 
@@ -369,17 +382,32 @@ function Player() {
     const poll = async () => {
       const request = revision.current
       try {
+        const started = performance.now()
         const current = await invoke<PlaybackState>('player_state')
-        if (!disposed && request === revision.current) setState(current)
+        if (!disposed && request === revision.current) {
+          nativeClock.current = { state: current, at: (started + performance.now()) / 2 }
+          setState(current)
+        }
       } catch (cause) {
         if (!disposed) setError(String(cause))
-      } finally { if (!disposed) timer = setTimeout(() => void poll(), 160) }
+      } finally {
+        if (!disposed) {
+          const playingAudition = audition && !nativeClock.current?.state.paused
+          timer = setTimeout(() => void poll(), playingAudition ? 24 : 120)
+        }
+      }
     }
     void poll()
     return () => { disposed = true; clearTimeout(timer) }
-  }, [ready])
+  }, [ready, Boolean(audition)])
 
   const control = useCallback(async (action: Control) => {
+    timelineAudio.current?.resume()
+    if (action.kind === 'seek' || action.kind === 'jump' || action.kind === 'toggle_pause'
+        || action.kind === 'chapter' || action.kind === 'speed' || action.kind === 'speed_step') {
+      timelineAudio.current?.stop()
+      nativeClock.current = null
+    }
     if (isFallback) {
       const el = activeMediaElement()
       if (!el && action.kind !== 'audio' && action.kind !== 'fullscreen' && action.kind !== 'exit_fullscreen') return
@@ -403,11 +431,18 @@ function Player() {
         case 'volume':
           if (el && Number.isFinite(action.value)) {
             el.volume = Math.max(0, Math.min(1, action.value / 100))
-            if (action.value > 0 && el.muted) el.muted = false
+            if (action.value > 0) {
+              if (fallbackAuditionMute.current?.element === el) fallbackAuditionMute.current.muted = false
+              else if (el.muted) el.muted = false
+            }
           }
           break
         case 'toggle_mute':
-          if (el) el.muted = !el.muted
+          if (el) {
+            const muted = fallbackAuditionMute.current
+            if (muted?.element === el) muted.muted = !muted.muted
+            else el.muted = !el.muted
+          }
           break
         case 'speed':
           if (el && Number.isFinite(action.value)) el.playbackRate = Math.max(0.5, Math.min(3, action.value))
@@ -446,7 +481,11 @@ function Player() {
     const request = ++revision.current
     try {
       const result = await invoke<PlaybackState>('player_control', { control: action })
-      if (request === revision.current) { setState(result); setError('') }
+      if (request === revision.current) {
+        nativeClock.current = { state: result, at: performance.now() }
+        setState(result)
+        setError('')
+      }
     } catch (cause) { if (request === revision.current) setError(String(cause)) }
   }, [activeMediaElement, fallbackMedia?.chapters, isFallback, loadFallbackMedia, ready, syncFallbackState])
 
@@ -510,7 +549,150 @@ function Player() {
   }, [activeJobId])
 
   const timelineError = useCallback((message: string) => setError(message), [])
-  const timelinePreviewed = useCallback((view: PreviewSliceView) => { setPreviewMeta(view); setError('') }, [])
+  const timelinePreview = useCallback(async (
+    key: string,
+    render: () => Promise<PreviewSliceView>,
+    isCurrent: () => boolean,
+    seek: boolean,
+  ) => {
+    const request = ++auditionRequest.current
+    const cache = auditionCache.current
+    let next = cache.get(key)
+    if (!next) {
+      const view = await render()
+      if (request !== auditionRequest.current || !isCurrent()) return
+      const response = await fetch(convertFileSrc(view.path))
+      if (!response.ok) throw new Error(`Could not read preview audio (${response.status})`)
+      const bytes = await response.arrayBuffer()
+      if (request !== auditionRequest.current || !isCurrent()) return
+      const audio = timelineAudio.current ??= new TimelineAudio()
+      const buffer = await audio.decode(bytes)
+      if (request !== auditionRequest.current || !isCurrent()) return
+      next = { view, buffer }
+    }
+    cache.delete(key)
+    cache.set(key, next)
+    if (cache.size > 8) cache.delete(cache.keys().next().value!)
+    timelineAudio.current?.resume()
+    setAudition(next)
+    if (seek) await control({ kind: 'seek', seconds: next.view.preview_offset_ms / 1_000 })
+    setError('')
+  }, [control])
+  const stopAudition = useCallback(() => {
+    auditionRequest.current += 1
+    timelineAudio.current?.stop()
+    setAudition(null)
+    setLoopAudition(false)
+  }, [])
+
+  useEffect(() => () => {
+    auditionRequest.current += 1
+    timelineAudio.current?.dispose()
+  }, [])
+  useEffect(() => {
+    stopAudition()
+    auditionCache.current.clear()
+    setLiveCuts(null)
+  }, [activeJobId, timelineReload, stopAudition])
+  useEffect(() => {
+    if (!timelineOpen) stopAudition()
+  }, [timelineOpen, stopAudition])
+
+  const onMasterVideo = state?.media_kind === 'final_mkv'
+  const auditionActive = audition !== null
+  const auditionTransport = useRef({ audition, loop: loopAudition })
+  useLayoutEffect(() => {
+    auditionTransport.current = { audition, loop: loopAudition }
+  }, [audition, loopAudition])
+  useEffect(() => {
+    if (!auditionActive || !onMasterVideo || !timelineOpen) return
+    const audio = timelineAudio.current
+    if (!audio) return
+    const video = isFallback ? activeMediaElement() : null
+    let frame = 0
+    let muteRequested = false
+    let muteConfirmed = false
+    let muteRevision = 0
+    let loopPending = false
+    let previouslyInside = false
+    let lastBuffer: AudioBuffer | null = null
+    let disposed = false
+    const setMuted = (active: boolean) => {
+      if (active === muteRequested) return
+      muteRequested = active
+      muteConfirmed = false
+      const request = ++muteRevision
+      if (video) {
+        if (active) {
+          fallbackAuditionMute.current = { element: video, muted: video.muted }
+          video.muted = true
+          muteConfirmed = video.muted
+        } else {
+          const previous = fallbackAuditionMute.current
+          fallbackAuditionMute.current = null
+          if (previous) video.muted = previous.muted
+        }
+      } else if (ready) {
+        nativeMuteQueue.current = nativeMuteQueue.current.then(async () => {
+          if (active && (disposed || request !== muteRevision)) return
+          await invoke('player_control', { control: { kind: 'audition_audio', active, job_id: activeJobId } })
+          if (!disposed && request === muteRevision) muteConfirmed = active
+        }).catch((cause) => { if (!disposed && request === muteRevision) setError(String(cause)) })
+      }
+    }
+    const update = (now: number) => {
+      const { audition: current, loop } = auditionTransport.current
+      if (!current || current.view.job_id !== activeJobId) {
+        audio.stop()
+        setMuted(false)
+        frame = requestAnimationFrame(update)
+        return
+      }
+      if (current.buffer !== lastBuffer) {
+        previouslyInside = false
+        loopPending = false
+        lastBuffer = current.buffer
+      }
+      const start = current.view.preview_offset_ms / 1_000
+      const end = start + Math.min(current.buffer.duration, current.view.window_ms / 1_000)
+      const clock = nativeClock.current
+      const master = clock?.state
+      const speed = video?.playbackRate ?? master?.speed ?? 1
+      const uncertain = video ? video.seeking || video.readyState < 3
+        : !clock || !master?.loaded || master.seeking || now - clock.at > 250
+      const paused = uncertain || (video ? video.paused : master?.paused !== false)
+      const position = video?.currentTime ?? (clock
+        ? clock.state.position + (paused ? 0 : Math.max(0, now - clock.at) * speed / 1_000)
+        : -1)
+      const inside = position >= start && position < end
+      if (inside) loopPending = false
+      if (loop && !paused && previouslyInside && position >= end && !loopPending) {
+        loopPending = true
+        void control({ kind: 'seek', seconds: start })
+      }
+      previouslyInside = inside || (paused && previouslyInside)
+      const volume = video
+        ? ((fallbackAuditionMute.current?.muted ?? video.muted) ? 0 : video.volume)
+        : master?.muted ? 0 : (master?.volume ?? 100) / 100
+      if (!audio.running || (!inside && !(uncertain && muteRequested))) {
+        // Stop the preview before restoring native output, including on WebView2.
+        audio.stop()
+        setMuted(false)
+      } else {
+        setMuted(true)
+        if (paused || !muteConfirmed || (video && !video.muted)
+          || !audio.play(current.buffer, position - start, speed, volume)) audio.stop()
+      }
+      frame = requestAnimationFrame(update)
+    }
+    frame = requestAnimationFrame(update)
+    return () => {
+      disposed = true
+      cancelAnimationFrame(frame)
+      audio.stop()
+      setMuted(false)
+    }
+  }, [activeJobId, activeMediaElement, auditionActive, control, isFallback, onMasterVideo, ready, timelineOpen])
   const toggleTimeline = useCallback(() => {
     setTimelineMounted(true)
     setTimelineOpen((open) => !open)
@@ -528,6 +710,16 @@ function Player() {
   }, [toggleTimeline])
 
   const inPreview = state?.media_kind === 'preview_slice'
+  const toggleAuditionLoop = () => {
+    if (!audition) return
+    if (!loopAudition) {
+      const start = audition.view.preview_offset_ms / 1_000
+      const end = start + audition.view.window_ms / 1_000
+      const position = activeMediaElement()?.currentTime ?? nativeClock.current?.state.position ?? -1
+      if (position < start || position >= end) void control({ kind: 'seek', seconds: start })
+    }
+    setLoopAudition(!loopAudition)
+  }
   useEffect(() => {
     if (!native || !inPreview || !activeJobId) return
     let cancelled = false
@@ -577,6 +769,7 @@ function Player() {
   const riskyMarkers = qa?.markers.filter((marker) => marker.code === 'RISKY_CUT') ?? []
   const selectedMarker = qa?.markers.find((marker) => marker.id === selectedMarkerId) ?? null
   const riskyCount = qa?.report?.critical_risky_cuts ?? riskyMarkers.length
+  const liveRiskyCount = liveCuts?.filter((cut) => cut.issue).length
 
   return <main className="player-app">
     <header className="player-heading">
@@ -627,7 +820,9 @@ function Player() {
           >
             <ShieldAlert size={15} />
             <span>QA Drawer</span>
-            {riskyCount > 0 && <b>{riskyCount}</b>}
+            {liveRiskyCount !== undefined
+              ? <b title="Risky cuts in unsaved edits">{liveRiskyCount}</b>
+              : riskyCount > 0 && <b>{riskyCount}</b>}
           </button>
         )}
         <button className="icon-button player-fullscreen" aria-label={state?.fullscreen ? 'Exit fullscreen' : 'Fullscreen'} title="Fullscreen (F)" disabled={!engineReady} onClick={() => void control({ kind: 'fullscreen' })}>
@@ -715,12 +910,10 @@ function Player() {
             />
           </div>
         )}
-        {((!isFallback && (!ready || state?.embedded === false)) || (isFallback && (!fallbackMedia || fallbackPreparing)) || rebuilding) && <div className="player-placeholder">
-          {(rebuilding || fallbackPreparing) ? <LoaderCircle size={29} className="animate-spin" /> : <Film size={29} />}
+        {((!isFallback && (!ready || state?.embedded === false)) || (isFallback && (!fallbackMedia || fallbackPreparing))) && <div className="player-placeholder">
+          {fallbackPreparing ? <LoaderCircle size={29} className="animate-spin" /> : <Film size={29} />}
           <span>
-            {rebuilding
-              ? 'Rebuilding audio track and running QA…'
-              : fallbackPreparing
+            {fallbackPreparing
                 ? 'Preparing WebView2 playback stream…'
                 : !native
                   ? 'Browser preview mode — EDL timeline & QA drawer interactive below.'
@@ -737,6 +930,7 @@ function Player() {
         <aside className="player-qa-drawer" aria-label="QA inspector drawer">
           <div className="player-drawer-head">
             <strong>QA Inspector</strong>
+            {liveRiskyCount !== undefined && <span>{liveRiskyCount} risky · {liveCuts?.length} edited cuts checked</span>}
             <button type="button" className="icon-button" aria-label="Close QA drawer" onClick={() => setDrawerOpen(false)}><X size={16} /></button>
           </div>
           <div className="player-drawer-body">
@@ -758,6 +952,7 @@ function Player() {
 
     {timelineMounted && activeJobId && (
       <TimelineDock
+        key={activeJobId}
         jobId={activeJobId}
         open={timelineOpen}
         mode={timelineMode}
@@ -769,7 +964,12 @@ function Player() {
         onClose={() => setTimelineOpen(false)}
         onSeek={(ms) => void timelineSeek(ms)}
         onMarkerSeek={(marker) => void timelineMarkerSeek(marker)}
-        onPreviewed={timelinePreviewed}
+        onPreview={timelinePreview}
+        onLiveCuts={setLiveCuts}
+        auditionActive={audition !== null}
+        loopAudition={loopAudition}
+        onToggleLoop={toggleAuditionLoop}
+        onStopAudition={stopAudition}
         onBackToFinal={() => void api.play(activeJobId).catch((cause) => setError(String(cause)))}
         onRebuilt={(view) => { qaRequest.current += 1; setQa(view); setError('') }}
         onError={timelineError}

@@ -4,8 +4,9 @@
   "version": "0.1.0",
   "identifier": "app.onepacesync.desktop",
   "build": {
-    "beforeDevCommand": "npm run dev",
-    "beforeBuildCommand": "npm run build",
+    "runner": "../../../scripts/tauri-cargo",
+    "beforeDevCommand": "node ../../scripts/bootstrap-and-build.mjs --prepare && npm run dev",
+    "beforeBuildCommand": "node ../../scripts/bootstrap-and-build.mjs --prepare && npm run build",
     "devUrl": "http://127.0.0.1:1420",
     "frontendDist": "../dist"
   },

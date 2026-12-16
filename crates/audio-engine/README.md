@@ -14,12 +14,23 @@ environment to the directory containing your LLVM DLL. The User value overrides
 the Cargo defaults. Open a new terminal or restart the IDE so it inherits the
 User setting.
 
-Local separation uses CPU ONNX Runtime by default. On Windows, the app downloads
-and caches Microsoft's CPU DLLs on first use. To enable DirectML
-on Windows, set `ORT_DYLIB_PATH` to the absolute path of `onnxruntime.dll` from
-`Microsoft.ML.OnnxRuntime.DirectML` version 1.24.2 and put its matching
-`DirectML.dll` in the same directory. The app falls back to CPU if DirectML cannot
-initialize.
+## Automatic GPU builds
+
+From the repository root run `node scripts/bootstrap-and-build.mjs --release`
+for onepace-cli. From apps/desktop run `npm run tauri -- dev` or
+`npm run tauri -- build` after installing frontend dependencies.
+
+Windows x64 builds download checksum-verified DirectML 1.15.4 and ONNX Runtime
+1.24.2 from NuGet when missing and try a silent Vulkan SDK installation with
+winget. Linux builds try apt-get with root or noninteractive sudo. macOS uses
+the default backend. Set `ONEPACE_CPU_ONLY=1` to skip GPU installation and
+build Whisper without Vulkan. Plain Cargo builds also omit Vulkan by default.
+
+Windows separation checks `ORT_DYLIB_PATH` first, then looks for
+`models/onnxruntime-1.24.2-x86_64/` beside the executable, in the development
+workspace and in the job models directory. Copy that folder with both DLLs
+when moving the binary. ONNX falls back to CPU if DirectML fails. If no usable
+runtime exists, first use requires network access to cache the CPU DLLs.
 
 Jobs under `jobs/` share the `models/` directory beside it. The first isolated
 clip downloads Kim Vocal 2 by KimberleyJensen, verifies its SHA-256, and caches its

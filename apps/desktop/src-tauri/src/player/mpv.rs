@@ -372,11 +372,15 @@ fn windows_candidate_files(names: &[&str]) -> Vec<PathBuf> {
         push_dir(parent.to_owned());
         push_dir(parent.join("resources"));
         push_dir(parent.join("bin"));
+        push_dir(parent.join("models/mpv"));
         for ancestor in parent.ancestors() {
             let app_tauri = ancestor.join("apps/desktop/src-tauri");
             if app_tauri.is_dir() {
                 push_dir(app_tauri.join("resources"));
                 push_dir(app_tauri.join("bin"));
+                push_dir(ancestor.join("bin"));
+                push_dir(ancestor.join("models"));
+                push_dir(ancestor.join("models/mpv"));
                 break;
             }
         }
@@ -388,12 +392,14 @@ fn windows_candidate_files(names: &[&str]) -> Vec<PathBuf> {
             if app_tauri.is_dir() {
                 push_dir(app_tauri.join("resources"));
                 push_dir(app_tauri.join("bin"));
+                push_dir(ancestor.join("bin"));
+                push_dir(ancestor.join("models"));
+                push_dir(ancestor.join("models/mpv"));
                 break;
             }
             if ancestor.join("tauri.conf.json").is_file() {
                 push_dir(ancestor.join("resources"));
                 push_dir(ancestor.join("bin"));
-                break;
             }
         }
     }

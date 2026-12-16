@@ -112,28 +112,15 @@ fn has_directml_runtime(models_dir: &Path) -> bool {
         if caps.directml {
             return true;
         }
-        let ort_custom = std::env::var_os("ORT_DYLIB_PATH")
-            .map(PathBuf::from)
-            .or_else(|| {
-                let candidate = models_dir
-                    .join(format!("onnxruntime-1.24.2-{}", std::env::consts::ARCH))
-                    .join("onnxruntime.dll");
-                candidate.is_file().then_some(candidate)
-            });
-        if let Some(path) = ort_custom
-            && let Ok(lib) = unsafe { libloading::Library::new(&path) }
-        {
-            let has_export = unsafe {
-                lib.get::<*const ()>(b"OrtSessionOptionsAppendExecutionProvider_DML\0")
-                    .is_ok()
-            };
-            if !has_export {
+        return windows_runtime::candidates(models_dir).any(|path| unsafe {
+            let Ok(lib) = libloading::Library::new(&path) else {
                 return false;
-            }
-        } else {
-            return false;
-        }
-        unsafe { libloading::Library::new("DirectML.dll").is_ok() }
+            };
+            lib.get::<*const ()>(b"OrtSessionOptionsAppendExecutionProvider_DML\0")
+                .is_ok()
+                && (libloading::Library::new(path.with_file_name("DirectML.dll")).is_ok()
+                    || libloading::Library::new("DirectML.dll").is_ok())
+        });
     }
     #[cfg(not(windows))]
     {

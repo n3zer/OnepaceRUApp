@@ -30,7 +30,7 @@ use fetcher::{EpisodeRegistry, RegistryError};
 use matcher::{INGEST_QA_FILE, IngestReport, matching::EDL_FILE};
 use pipeline::{
     Batch, BatchRequest, EpisodeSelection, PipelineError, PipelineManager, ProgressEvent,
-    QueueState, QueuedJob, RunScope,
+    QueueState, QueuedJob, RunScope, Stage,
 };
 use qa_auditor::{
     CUTS_CONTACT_SHEET_FILE, ContactSheetOptions, MATCH_PLOT_FILE,
@@ -51,6 +51,7 @@ struct Dashboard {
     settings: Arc<settings::SettingsManager>,
     catalog_sync: Arc<AsyncMutex<()>>,
     qa_edit: AsyncMutex<()>,
+    preview_render: AsyncMutex<()>,
     pipeline: PipelineManager,
     wake: Arc<Notify>,
 }
@@ -368,11 +369,14 @@ async fn inspect_qa(
 #[tauri::command]
 async fn get_player_timeline_data(
     job_id: String,
+    app: tauri::AppHandle,
     state: State<'_, Dashboard>,
     player: State<'_, player::Player>,
 ) -> BridgeResult<timeline::PlayerTimelineData> {
     bridge(
         async {
+            let progress = timeline::Progress::new(&app, &job_id, "load");
+            progress.emit(0, "Reading timeline", "CPU");
             let job = find_job(&state, job_id.clone()).await?;
             let dir = job_dir(&job)?;
             let manifest: Option<Manifest> = runner::read_json(&job.manifest_path)?;
@@ -383,15 +387,18 @@ async fn get_player_timeline_data(
                 runner::read_json(&dir.join(SAFE_CUT_QA_FILE))?.as_ref(),
                 &view.cuts,
             );
-            timeline::load_timeline_data(
-                job_id,
+            let data = timeline::load_timeline_data_with_progress(
+                job_id.clone(),
                 dir,
                 manifest.as_ref(),
                 edl.as_ref(),
                 view.duration_ms,
                 markers,
+                Some(&progress),
             )
-            .await
+            .await?;
+            progress.emit(100, "Timeline ready", "CPU");
+            Ok(data)
         }
         .await,
     )
@@ -418,25 +425,80 @@ async fn transcribe_full_episode(
 }
 
 #[tauri::command]
+async fn audit_timeline_cuts(
+    job_id: String,
+    cuts: Vec<[EdlSegment; 2]>,
+    state: State<'_, Dashboard>,
+) -> BridgeResult<Vec<Vec<CutAssessment>>> {
+    bridge(async {
+        let job = find_job(&state, job_id).await?;
+        let dir = job_dir(&job)?;
+        let manifest: Manifest = runner::read_json(&job.manifest_path)?
+            .context("The job manifest is unavailable")?;
+        let reference = manifest.source_paths.get("one_pace")
+            .map(|path| core_types::resolve_job_file(dir, path))
+            .filter(|path| path.is_file())
+            .unwrap_or_else(|| dir.join(FINAL_MKV_FILE));
+        let hint = |key: &str| manifest.metadata.get(key)
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok());
+        let mut options = audio_engine::CalibrationOptions {
+            ffmpeg: settings::resolve_tool_executable("ffmpeg"),
+            ffprobe: settings::resolve_tool_executable("ffprobe"),
+            reference_japanese_stream: hint("reference_audio_stream"),
+            ..Default::default()
+        };
+        let mut results = Vec::with_capacity(cuts.len());
+        let fixed = BTreeSet::from([0]);
+        for pair in cuts {
+            let mut edl = Edl { segments: normalize_edited_segments(Vec::from(pair)) };
+            validate_edl(&edl)?;
+            edl.resolve_donors(dir);
+            for segment in &edl.segments {
+                if let EdlSegmentKind::Match { donor_file, .. } = &segment.kind {
+                    options.donor_streams.entry(donor_file.clone()).or_insert(audio_engine::DonorStreams {
+                        russian: hint("donor_ru_stream"),
+                        japanese: None,
+                    });
+                }
+            }
+            let (_, report) = audio_engine::safe_cut::refine_cuts_with_fixed_boundaries(
+                &edl, &reference, &options, &fixed
+            ).await?;
+            results.push(report.cuts);
+        }
+        Ok(results)
+    }.await)
+}
+
+#[tauri::command]
 async fn preview_edl_edit(
     job_id: String,
     center_ms: u64,
     segments: Vec<EdlSegment>,
     app: tauri::AppHandle,
     state: State<'_, Dashboard>,
-    player: State<'_, player::Player>,
 ) -> BridgeResult<timeline::PreviewSliceView> {
     bridge(
         async {
             let job = find_job(&state, job_id.clone()).await?;
             let dir = job_dir(&job)?.canonicalize()?;
-            let _edit = state.qa_edit.lock().await;
+            let _render = state.preview_render.lock().await;
+            let progress = timeline::Progress::new(&app, &job_id, "preview");
+            progress.emit(0, "Preparing edited audio", "CPU");
             let normalized = normalize_edited_segments(segments);
             let preview_options = audio_engine::CalibrationOptions {
                 ffmpeg: settings::resolve_tool_executable("ffmpeg"),
                 ffprobe: settings::resolve_tool_executable("ffprobe"),
                 ..Default::default()
             };
+            let provider = audio_engine::vocal_separation::active_inference_provider();
+            let isolates_voice = normalized.iter().any(|segment| {
+                segment.isolate_vocals
+                    && segment.dst_start_ms < center_ms.saturating_add(4_000)
+                    && segment.dst_end_ms > center_ms.saturating_sub(4_000)
+            });
+            progress.emit(15, if isolates_voice { "Rendering and isolating voice" } else { "Rendering edited audio" }, if isolates_voice { &provider } else { "CPU" });
             let slice = render_edl_preview_slice_details(
                 &dir,
                 center_ms,
@@ -453,19 +515,8 @@ async fn preview_edl_edit(
                 slice_path.starts_with(&dir) && slice_path.is_file(),
                 "Invalid preview slice path"
             );
-            let title = format!("{} · Preview Slice", episode_title(&state, &job).await);
-            player
-                .open_media(
-                    &app,
-                    job_id.clone(),
-                    player::MediaKind::PreviewSlice,
-                    slice_path.clone(),
-                    title,
-                    None,
-                )
-                .await?;
             let payload = timeline::PreviewSliceView {
-                job_id,
+                job_id: job_id.clone(),
                 path: slice_path,
                 center_ms,
                 window_ms: slice.duration_ms,
@@ -473,8 +524,8 @@ async fn preview_edl_edit(
                 total_duration_ms: slice.total_duration_ms,
             };
             write_json_atomic(&dir, &dir.join("preview_timeline.json"), &payload)?;
-            let _ = app.emit_to("player", "player-preview-slice", &payload);
-            let _ = app.emit_to("main", "player-preview-slice", &payload);
+            let provider = audio_engine::vocal_separation::active_inference_provider();
+            progress.emit(100, "Edited audio ready", if isolates_voice { &provider } else { "CPU" });
             Ok(payload)
         }
         .await,
@@ -1558,6 +1609,7 @@ async fn start(app: tauri::AppHandle, root: PathBuf) -> Result<()> {
         settings: settings_mgr.clone(),
         catalog_sync: catalog_sync.clone(),
         qa_edit: AsyncMutex::new(()),
+        preview_render: AsyncMutex::new(()),
         pipeline: pipeline.clone(),
         wake: wake.clone(),
     });
@@ -1578,6 +1630,40 @@ async fn start(app: tauri::AppHandle, root: PathBuf) -> Result<()> {
         loop {
             match events.recv().await {
                 Ok(progress) => {
+                    if event_app.try_state::<player::Player>()
+                        .is_some_and(|player| player.is_rebuilding(&progress.job_id))
+                    {
+                        let phase = (progress.progress_pct * 7.0 - 400.0).clamp(0.0, 200.0);
+                        let label = match (progress.queue_state, progress.stage) {
+                            (QueueState::Cancelled, _) => "Export stopped",
+                            (QueueState::Finished, _) if progress.status == JobStatus::Failed => "Export failed",
+                            (QueueState::Finished, _) => "Export finished",
+                            (_, Stage::BuildAudio) if phase < 24.9 => "Checking cut boundaries",
+                            (_, Stage::BuildAudio) if phase < 89.9 => "Rendering edited audio and muxing final MKV",
+                            (_, Stage::BuildAudio) => "Updating export visuals",
+                            (_, Stage::Audit) => "Running QA audit",
+                            _ => "Completing export",
+                        };
+                        let percent = if progress.queue_state == QueueState::Finished
+                            && progress.status != JobStatus::Failed
+                        {
+                            100.0
+                        } else {
+                            phase * 0.5
+                        };
+                        let provider = if label == "Rendering edited audio and muxing final MKV" {
+                            audio_engine::vocal_separation::active_inference_provider()
+                        } else {
+                            "CPU".into()
+                        };
+                        let _ = event_app.emit_to("player", "timeline-progress", serde_json::json!({
+                            "job_id": progress.job_id,
+                            "operation": "export",
+                            "percent": percent,
+                            "label": label,
+                            "provider": provider,
+                        }));
+                    }
                     handle_finished_progress(&event_app, &progress).await;
                     batch_arc::emit_if_tracked(&event_app, &progress).await;
                     let _ = event_app.emit_to("main", "pipeline-progress", &progress);
@@ -1660,6 +1746,7 @@ fn main() {
             seek_job_marker,
             apply_edl_adjustments,
             get_player_timeline_data,
+            audit_timeline_cuts,
             preview_edl_edit,
             get_preview_timeline,
             transcribe_timeline_range,

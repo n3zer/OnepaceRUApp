@@ -655,6 +655,7 @@ impl LocalRunner {
                         },
                     )
                     .await?;
+                    progress.report(90.0);
                     write_edl_visuals(&edl, &reference, dir, &mut manifest, tools).await;
                     manifest.artifacts.extend([
                         ("build_audio_edl".into(), refined),

@@ -125,6 +125,7 @@ pub(super) async fn render(
             pace: 1.0,
             frames: end - first,
             gain_db: reference_gain_db,
+            preview_micro_tempo: false,
         },
         Some(job_dir),
         options,
@@ -259,12 +260,9 @@ pub(super) async fn render(
                         let rel_start = ov.start - task.range.start;
                         let ov_rel_ms = rel_start as f64 / FRAMES_PER_MS as f64;
                         let ov_clip = Clip {
-                            path: &task.clip.path,
-                            stream: task.clip.stream,
                             start_ms: task.clip.start_ms + ov_rel_ms * task.clip.pace,
-                            pace: task.clip.pace,
                             frames: ov_frames,
-                            gain_db: task.clip.gain_db,
+                            ..task.clip.as_clip()
                         };
                         let ov_work = task.layer_work.join(format!("ov-{ov_index}"));
                         tokio::fs::create_dir_all(&ov_work).await?;

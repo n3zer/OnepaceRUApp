@@ -499,7 +499,17 @@ impl Player {
             .as_mut()
             .context("The native player has not started")?;
         session.drain(window)?;
-        session.control(control, window)?;
+        if let Control::AuditionAudio { active, job_id: audition_job } = control {
+            if job_id.as_deref() == Some(audition_job.as_str())
+                && media_kind == Some(MediaKind::FinalMkv)
+            {
+                session.audition_audio(active)?;
+            } else {
+                ensure!(!active, "The preview video has changed");
+            }
+        } else {
+            session.control(control, window)?;
+        }
         session.state(window, job_id, media_kind, rebuilding, marker_id)
     }
 }
@@ -585,6 +595,7 @@ pub(super) enum Control {
     Jump { seconds: f64 },
     Volume { value: f64 },
     ToggleMute,
+    AuditionAudio { active: bool, job_id: String },
     Speed { value: f64 },
     SpeedStep { direction: i8 },
     Audio { mode: AudioMode },
@@ -628,6 +639,7 @@ pub(super) struct PlaybackState {
     position: f64,
     duration: f64,
     paused: bool,
+    seeking: bool,
     muted: bool,
     volume: f64,
     speed: f64,
@@ -658,6 +670,7 @@ struct Session {
     subtitles: Vec<Subtitle>,
     chapters: Vec<Chapter>,
     pending_restore: Option<ReloadRestore>,
+    audition_mute: Option<bool>,
 }
 
 impl Session {
@@ -675,6 +688,7 @@ impl Session {
                 subtitles: Vec::new(),
                 chapters: Vec::new(),
                 pending_restore: None,
+                audition_mute: None,
             },
             resolved_path,
         ))
@@ -690,6 +704,7 @@ impl Session {
     }
 
     fn unload(&mut self) -> Result<()> {
+        self.audition_audio(false)?;
         if self.stereo_ab {
             let _ = self.mpv.set("lavfi-complex", "");
         }
@@ -702,6 +717,7 @@ impl Session {
     }
 
     fn load(&mut self, path: &Path, title: &str, restore: Option<ReloadRestore>) -> Result<()> {
+        self.audition_audio(false)?;
         let file = path
             .to_str()
             .context("Playback path must be valid Unicode")?;
@@ -895,7 +911,8 @@ impl Session {
             position: self.finite("time-pos", 0.0),
             duration: self.finite("duration", 0.0),
             paused: self.mpv.flag("pause"),
-            muted: self.mpv.flag("mute"),
+            seeking: self.mpv.flag("seeking") || self.mpv.flag("paused-for-cache"),
+            muted: self.audition_mute.unwrap_or_else(|| self.mpv.flag("mute")),
             volume: self.finite("volume", 100.0),
             speed: self.finite("speed", 1.0),
             fullscreen: self.is_fullscreen(window)?,
@@ -987,6 +1004,19 @@ impl Session {
         self.mpv.set("aid", &id.to_string())
     }
 
+    fn audition_audio(&mut self, active: bool) -> Result<()> {
+        if active {
+            let was_muted = self.audition_mute.unwrap_or_else(|| self.mpv.flag("mute"));
+            self.mpv.set("mute", "yes")?;
+            self.audition_mute = Some(was_muted);
+            ensure!(self.mpv.flag("mute"), "The video audio did not mute");
+        } else if !active && let Some(muted) = self.audition_mute {
+            self.mpv.set("mute", if muted { "yes" } else { "no" })?;
+            self.audition_mute = None;
+        }
+        Ok(())
+    }
+
     fn control(&mut self, control: Control, window: &WebviewWindow) -> Result<()> {
         match control {
             Control::Fullscreen => return self.fullscreen(window, None),
@@ -1010,7 +1040,14 @@ impl Session {
             Control::Volume { value } if value.is_finite() => {
                 self.mpv.set("volume", &value.clamp(0.0, 100.0).to_string())
             }
-            Control::ToggleMute => self.mpv.command(&["cycle", "mute"]),
+            Control::ToggleMute => {
+                if let Some(muted) = &mut self.audition_mute {
+                    *muted = !*muted;
+                    Ok(())
+                } else {
+                    self.mpv.command(&["cycle", "mute"])
+                }
+            }
             Control::Speed { value } => self.speed(value),
             Control::SpeedStep { direction } => self.step_speed(direction),
             Control::Audio { mode } => self.select_audio(mode),

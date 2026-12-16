@@ -26,12 +26,35 @@ pub(super) fn capabilities() -> RuntimeCapabilities {
     *CAPS.get().unwrap_or(&RuntimeCapabilities::default())
 }
 
+pub(super) fn candidates(models: &Path) -> impl Iterator<Item = PathBuf> {
+    let folder = format!("onnxruntime-1.24.2-{}", std::env::consts::ARCH);
+    let exe = std::env::current_exe().ok();
+    let adjacent = exe
+        .as_deref()
+        .and_then(Path::parent)
+        .map(|p| p.join("models"));
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .filter(|root| exe.as_ref().is_some_and(|p| p.starts_with(root)))
+        .map(|root| root.join("models"));
+    std::env::var_os("ORT_DYLIB_PATH")
+        .map(PathBuf::from)
+        .into_iter()
+        .chain(
+            [adjacent, workspace, Some(models.to_owned())]
+                .into_iter()
+                .flatten()
+                .map(move |root| root.join(&folder).join(RUNTIME))
+                .filter(|p| p.is_file()),
+        )
+}
+
 pub(super) async fn initialize(models: &Path) -> Result<RuntimeCapabilities> {
-    static LOADED: tokio::sync::OnceCell<RuntimeCapabilities> =
-        tokio::sync::OnceCell::const_new();
+    static LOADED: tokio::sync::OnceCell<RuntimeCapabilities> = tokio::sync::OnceCell::const_new();
     LOADED.get_or_try_init(|| async {
-        if let Some(path) = std::env::var_os("ORT_DYLIB_PATH") {
-            match load(&PathBuf::from(path), true) {
+        for path in candidates(models) {
+            match load(&path, true) {
                 Ok(caps) => {
                     let _ = CAPS.set(caps);
                     return Ok(caps);
@@ -52,7 +75,7 @@ pub(super) async fn initialize(models: &Path) -> Result<RuntimeCapabilities> {
             ),
             arch => anyhow::bail!("No local ONNX Runtime distribution for Windows {arch}"),
         };
-        let dir = models.join(format!("onnxruntime-1.24.2-{}", std::env::consts::ARCH));
+        let dir = models.join(format!("onnxruntime-1.24.2-{}-cpu", std::env::consts::ARCH));
         let path = dir.join(RUNTIME);
         if !path.is_file() {
             // Use the C-API DLLs from Microsoft's wheel. Python is not needed at runtime.
@@ -83,6 +106,12 @@ fn load(path: &Path, custom_dylib: bool) -> Result<RuntimeCapabilities> {
     // The pin-verified or explicitly configured DLL must implement the ONNX Runtime C API.
     // Its module must stay loaded as long as any session can use its API table.
     unsafe {
+        let dml = path.with_file_name("DirectML.dll");
+        let local = Library::load_with_flags(
+            dml,
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+        )
+        .ok();
         let lib = Library::load_with_flags(
             &path,
             LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
@@ -106,7 +135,10 @@ fn load(path: &Path, custom_dylib: bool) -> Result<RuntimeCapabilities> {
         let has_dml_export = lib
             .get::<*const ()>(b"OrtSessionOptionsAppendExecutionProvider_DML\0")
             .is_ok()
-            && Library::new("DirectML.dll").is_ok();
+            && (local.is_some() || Library::new("DirectML.dll").is_ok());
+        if has_dml_export {
+            std::mem::forget(local);
+        }
         std::mem::forget(lib);
         Ok(RuntimeCapabilities {
             custom_dylib,
