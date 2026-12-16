@@ -289,28 +289,28 @@
     "semantic_hash": "2e36cae9fc5a8d81689acc855c191ba4"
   },
   "crates/audio-engine/src/safe_cut.rs": {
-    "mtime": 1797441556.5291553,
-    "seen": 1797442976.1863818,
-    "ast_hash": "7d1e051d019e92ec44bd75849012e910",
-    "semantic_hash": "7d1e051d019e92ec44bd75849012e910"
+    "mtime": 1797453123.4571552,
+    "seen": 1797453141.4969907,
+    "ast_hash": "43a66258902896f2a8abebfd35734a74",
+    "semantic_hash": ""
   },
   "crates/audio-engine/src/assembly.rs": {
-    "mtime": 1797447081.3494663,
-    "seen": 1797447171.2671604,
+    "mtime": 1797453123.4550066,
+    "seen": 1797453141.4959905,
     "ast_hash": "fe96d7ae74a6f832753e42427a49c0db",
     "semantic_hash": ""
   },
   "crates/audio-engine/src/assembly/mux.rs": {
-    "mtime": 1797425252.658265,
-    "seen": 1797442976.1853821,
-    "ast_hash": "182821daf59404974305b0d154e9f12c",
-    "semantic_hash": "182821daf59404974305b0d154e9f12c"
+    "mtime": 1797453123.4560556,
+    "seen": 1797453141.4959905,
+    "ast_hash": "e0216be43d74eea2a57673704d68fe07",
+    "semantic_hash": ""
   },
   "crates/audio-engine/src/assembly/tests.rs": {
-    "mtime": 1797380945.6850145,
-    "seen": 1797442976.1853821,
-    "ast_hash": "f09dac87ae7717c30f520d931e2cb83d",
-    "semantic_hash": "f09dac87ae7717c30f520d931e2cb83d"
+    "mtime": 1797453123.456626,
+    "seen": 1797453141.4959905,
+    "ast_hash": "f019bf28473e07b8c120cf185fd83874",
+    "semantic_hash": ""
   },
   "crates/qa-auditor/src/audit.rs": {
     "mtime": 1797381744.9923177,
@@ -410,15 +410,15 @@
     "ast_empty": true
   },
   "apps/desktop/src-tauri/src/main.rs": {
-    "mtime": 1797445597.7966583,
-    "seen": 1797445789.9626873,
+    "mtime": 1797453123.4513557,
+    "seen": 1797453141.4939907,
     "ast_hash": "35cf94dd16b8bd6d9729e852288ea8ba",
     "semantic_hash": ""
   },
   "apps/desktop/src-tauri/src/runner.rs": {
-    "mtime": 1797445597.956493,
-    "seen": 1797445789.9636853,
-    "ast_hash": "4ae7f8752f5f8f97e5fb0b7cf54447a0",
+    "mtime": 1797453123.4529166,
+    "seen": 1797453141.4939907,
+    "ast_hash": "07b5773910268535790da71473801150",
     "semantic_hash": ""
   },
   "apps/desktop/src-tauri/tauri.conf.json": {
@@ -458,9 +458,9 @@
     "semantic_hash": "51e5b1a0aed6d9bb7e36ee9fa0ba17a1"
   },
   "apps/desktop/src-tauri/src/player/mod.rs": {
-    "mtime": 1797446336.02092,
-    "seen": 1797446402.7384074,
-    "ast_hash": "092ff641f5d5b2463e0f7432f6d58c72",
+    "mtime": 1797453123.452393,
+    "seen": 1797453141.4939907,
+    "ast_hash": "c27cb2765f492bf3410b010cff9fbaa0",
     "semantic_hash": ""
   },
   "apps/desktop/src-tauri/src/player/mpv.rs": {
@@ -476,9 +476,9 @@
     "semantic_hash": "5ca7469fb94753708a9cf360e74c5535"
   },
   "apps/desktop/src/player.tsx": {
-    "mtime": 1797446793.546284,
-    "seen": 1797447025.4762955,
-    "ast_hash": "a7563ce84e314dbec908d11f94651453",
+    "mtime": 1797453123.4534397,
+    "seen": 1797453141.4949906,
+    "ast_hash": "00032e17f46c1d37caf51df9934be06e",
     "semantic_hash": ""
   },
   "apps/desktop/player.html": {
@@ -575,8 +575,8 @@
     "semantic_hash": ""
   },
   "apps/desktop/src/timeline-dock.tsx": {
-    "mtime": 1797445884.309708,
-    "seen": 1797445911.0507917,
+    "mtime": 1797453123.4544823,
+    "seen": 1797453141.4959905,
     "ast_hash": "a410abce6beb3e65bd87dfa190beab78",
     "semantic_hash": ""
   },
@@ -593,9 +593,9 @@
     "semantic_hash": "633cc6b02046deb0858ef2480dfea5b7"
   },
   "crates/audio-engine/src/assembly/layered.rs": {
-    "mtime": 1797447081.4786246,
-    "seen": 1797447171.2671604,
-    "ast_hash": "d6331c6b9d7d076029aec49b1593d367",
+    "mtime": 1797453123.4555323,
+    "seen": 1797453141.4959905,
+    "ast_hash": "65757d9c8114eb1f455720d546776a39",
     "semantic_hash": ""
   },
   "crates/audio-engine/src/assembly/voice_mix.rs": {
@@ -732,15 +732,27 @@
     "semantic_hash": ""
   },
   "apps/desktop/src/timeline-audio.ts": {
-    "mtime": 1797446266.962615,
-    "seen": 1797446402.7414074,
-    "ast_hash": "2101a926f33086584d3c817e9928d9d3",
+    "mtime": 1797453123.4534397,
+    "seen": 1797453141.4959905,
+    "ast_hash": "9192a661ddadacf06b78d6b798e08c0e",
     "semantic_hash": ""
   },
   "apps/desktop/tests/timeline-audio.test.mjs": {
-    "mtime": 1797446336.1498165,
-    "seen": 1797446402.7414074,
-    "ast_hash": "b7f564cca96a4cf8db9070850e913363",
+    "mtime": 1797453123.4544823,
+    "seen": 1797453141.4959905,
+    "ast_hash": "80ac21b96bb9dd8a7690c6eada2da5c5",
+    "semantic_hash": ""
+  },
+  "LICENSE.txt": {
+    "mtime": 1797452907.9480875,
+    "seen": 1797453141.50561,
+    "ast_hash": "061dce8e05a680e8920bff7331f8135b",
+    "semantic_hash": ""
+  },
+  "README.md": {
+    "mtime": 1797453133.8900664,
+    "seen": 1797453141.50561,
+    "ast_hash": "699ed9af5a8577937385d9ec8c62ca58",
     "semantic_hash": ""
   },
   "apps/desktop/package-lock.json": {

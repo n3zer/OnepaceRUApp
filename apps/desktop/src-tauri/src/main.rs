@@ -12,7 +12,8 @@ mod timeline;
 use std::{
     collections::BTreeSet,
     fs,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
+    process::Command,
     sync::Arc,
     time::Duration,
 };
@@ -683,6 +684,24 @@ async fn qa_artifact_image(
             }
             let bytes = tokio::fs::read(&target).await?;
             Ok(format!("data:{mime};base64,{}", encode_base64(&bytes)))
+        }
+        .await,
+    )
+}
+
+#[tauri::command]
+async fn open_job_folder(job_id: String, state: State<'_, Dashboard>) -> BridgeResult<()> {
+    bridge(
+        async {
+            let job = find_job(&state, job_id.clone()).await?;
+            let jobs_root = state.settings.jobs_dir();
+            let dir = resolve_job_folder_target(
+                &state.root,
+                &jobs_root,
+                Some(&job.manifest_path),
+                &job_id,
+            )?;
+            open_directory_in_explorer(&dir)
         }
         .await,
     )
@@ -1550,6 +1569,92 @@ fn job_dir(job: &QueuedJob) -> Result<&Path> {
     job.manifest_path.parent().context("Invalid job directory")
 }
 
+fn is_single_normal_component(value: &str) -> bool {
+    let mut components = Path::new(value).components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(Component::Normal(_)), None)
+    )
+}
+
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(raw) = path.to_str() {
+            if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+                return PathBuf::from(format!(r"\\{rest}"));
+            }
+            if let Some(rest) = raw.strip_prefix(r"\\?\") {
+                return PathBuf::from(rest);
+            }
+        }
+    }
+    path
+}
+
+fn canonicalize_for_explorer(path: &Path) -> Result<PathBuf> {
+    let canonical = fs::canonicalize(path)
+        .with_context(|| format!("Could not resolve directory {}", path.display()))?;
+    Ok(strip_windows_verbatim_prefix(canonical))
+}
+
+fn resolve_job_folder_target(
+    root: &Path,
+    jobs_root: &Path,
+    manifest_path: Option<&Path>,
+    job_id: &str,
+) -> Result<PathBuf> {
+    let manifest_dir = manifest_path
+        .map(|path| resolve_manifest_path(root, path))
+        .and_then(|resolved| resolved.parent().map(Path::to_path_buf));
+    if let Some(dir) = manifest_dir.as_deref().filter(|dir| dir.is_dir()) {
+        return canonicalize_for_explorer(dir);
+    }
+    if is_single_normal_component(job_id) {
+        let candidate = jobs_root.join(job_id);
+        if candidate.is_dir() {
+            return canonicalize_for_explorer(&candidate);
+        }
+    }
+    if let Some(parent) = manifest_dir
+        .as_deref()
+        .and_then(Path::parent)
+        .filter(|dir| dir.is_dir())
+    {
+        return canonicalize_for_explorer(parent);
+    }
+    if jobs_root.is_dir() {
+        return canonicalize_for_explorer(jobs_root);
+    }
+    bail!("Project folder does not exist for job {job_id}")
+}
+
+fn open_directory_in_explorer(dir: &Path) -> Result<()> {
+    ensure!(dir.is_dir(), "Directory does not exist: {}", dir.display());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut command = Command::new("explorer");
+        command.arg(dir).creation_flags(0x0800_0000);
+        command.spawn().context("Could not launch Windows Explorer")?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(dir)
+            .spawn()
+            .context("Could not launch Finder")?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Command::new("xdg-open")
+            .arg(dir)
+            .spawn()
+            .context("Could not launch file manager")?;
+    }
+    Ok(())
+}
+
 fn data_root(app: &tauri::AppHandle) -> Result<PathBuf> {
     if let Some(home) = std::env::var_os("ONEPACE_SYNC_HOME") {
         return Ok(std::path::absolute(home)?);
@@ -1741,6 +1846,7 @@ fn main() {
             job_logs::unwatch_job_logs,
             inspect_qa,
             qa_artifact_image,
+            open_job_folder,
             play_job,
             play_qa_reel,
             seek_job_marker,
@@ -1882,5 +1988,38 @@ mod tests {
         assert_eq!(encode_base64(b"PNG"), "UE5H");
         assert_eq!(encode_base64(b"QA"), "UUE=");
         assert_eq!(encode_base64(b"X"), "WA==");
+    }
+
+    #[test]
+    fn resolve_job_folder_target_prefers_job_dir_and_falls_back_to_jobs_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let jobs_root = root.join("jobs");
+        let job_sub = jobs_root.join("job-123");
+        fs::create_dir_all(&job_sub).unwrap();
+
+        let manifest_rel = Path::new("jobs/job-123/manifest.json");
+        let resolved =
+            resolve_job_folder_target(root, &jobs_root, Some(manifest_rel), "job-123").unwrap();
+        assert_eq!(resolved, canonicalize_for_explorer(&job_sub).unwrap());
+
+        let missing_manifest = Path::new("jobs/failed-job/manifest.json");
+        let fallback =
+            resolve_job_folder_target(root, &jobs_root, Some(missing_manifest), "failed-job")
+                .unwrap();
+        assert_eq!(fallback, canonicalize_for_explorer(&jobs_root).unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn strip_windows_verbatim_prefix_handles_drive_and_unc_paths() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(r"\\?\F:\OnepaceApp\jobs\123")),
+            PathBuf::from(r"F:\OnepaceApp\jobs\123")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(r"\\?\UNC\server\share\jobs\123")),
+            PathBuf::from(r"\\server\share\jobs\123")
+        );
     }
 }

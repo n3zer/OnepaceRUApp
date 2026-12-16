@@ -1,6 +1,6 @@
 import { StrictMode, useCallback, useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import { Activity, AudioLines, Check, ChevronDown, ChevronRight, CircleAlert, CircleCheck, Clock3, Clapperboard, Layers, LayoutDashboard, ListVideo, LoaderCircle, Pause, Play, Plus, RotateCcw, Search, Settings as SettingsIcon, ShieldCheck, Terminal, Trash2, X } from 'lucide-react'
+import { Activity, AudioLines, Check, ChevronDown, ChevronRight, CircleAlert, CircleCheck, Clock3, Clapperboard, FolderOpen, Layers, LayoutDashboard, ListVideo, LoaderCircle, Pause, Play, Plus, RotateCcw, Search, Settings as SettingsIcon, ShieldCheck, Terminal, Trash2, X } from 'lucide-react'
 import '@fontsource-variable/manrope'
 import { api, native, subscribe, type AppSettings, type Episode, type Job, type QaView, type Selection, type Stage } from './api'
 import { BatchArcDialog } from './batch-arc-dialog'
@@ -46,7 +46,7 @@ function StageTrack({ job }: { job: Job }) {
   })}</ol>
 }
 
-function JobRow({ job, episode, busy, action, onConsole, onDelete }: { job: Job; episode?: Episode; busy: boolean; action: (name: 'pause' | 'retry' | 'inspect' | 'play', job: Job) => void; onConsole: (job: Job) => void; onDelete: (job: Job) => void }) {
+function JobRow({ job, episode, busy, action, onOpenFolder, onConsole, onDelete }: { job: Job; episode?: Episode; busy: boolean; action: (name: 'pause' | 'retry' | 'inspect' | 'play', job: Job) => void; onOpenFolder: (job: Job) => void; onConsole: (job: Job) => void; onDelete: (job: Job) => void }) {
   const status = disposition(job)
   const retryable = job.event.queue_state === 'Paused' || (job.event.queue_state === 'Finished' && ['Failed', 'NeedsReview'].includes(job.event.status))
   const pausable = job.event.queue_state === 'Queued'
@@ -61,7 +61,8 @@ function JobRow({ job, episode, busy, action, onConsole, onDelete }: { job: Job;
     <td><div className="row-actions">
       <button className="icon-button" title="Play" aria-label={`Play ${title}`} disabled={busy || !job.playable} onClick={() => action('play', job)}><Play size={15} /></button>
       <button className="icon-button" title="Inspect QA" aria-label={`Inspect QA for ${title}`} disabled={busy || (!job.reviewable && !job.error && !retryable)} onClick={() => action('inspect', job)}><ShieldCheck size={16} /></button>
-      <button type="button" className="icon-button console-action" title="Console" aria-label={`Console for ${title}`} onClick={() => onConsole(job)}><Terminal size={16} /></button>
+      <button type="button" className="icon-button console-action" title="Console" aria-label={`Console for ${title}`} onClick={(event) => { event.stopPropagation(); onConsole(job) }}><Terminal size={16} /></button>
+      <button type="button" className="icon-button open-folder-action" title="Open project folder" aria-label={`Open project folder for ${title}`} onClick={(event) => { event.stopPropagation(); onOpenFolder(job) }}><FolderOpen size={16} /></button>
       {retryable ? <button className="icon-button" title={job.event.queue_state === 'Paused' ? 'Resume' : 'Retry'} aria-label={`Retry or resume ${title}`} disabled={busy} onClick={() => action('retry', job)}><RotateCcw size={16} /></button>
       : <button className="icon-button" title="Pause" aria-label={`Pause ${title}`} disabled={busy || !pausable} onClick={() => action('pause', job)}><Pause size={16} /></button>}
       <button type="button" className="icon-button delete-job-action" title={running ? 'Pause processing before deleting' : 'Delete queue entry'} aria-label={`Delete ${title} from queue`} disabled={busy || running} onClick={() => onDelete(job)}><Trash2 size={15} /></button>
@@ -230,7 +231,7 @@ function App() {
           <div className="queue-heading"><div><h2 id="queue-heading">Batch queue</h2><p>{jobs.length} {jobs.length === 1 ? 'job' : 'jobs'} across {batches.size} {batches.size === 1 ? 'batch' : 'batches'}</p></div><label className="batch-select"><select aria-label="Filter by batch" value={batchId} onChange={(event) => setBatchId(event.target.value)}><option value="">All batches</option>{[...batches.entries()].map(([id, items]) => <option value={id} key={id}>{batchTitle(items)} · {id.slice(0, 8)}</option>)}</select><ChevronDown size={15} /></label></div>
           <div className="queue-board">
             <div className="queue-toolbar"><div className="filter-tabs" aria-label="Filter job status">{filters.map((item) => <button type="button" key={item} onClick={() => setFilter(item)} aria-pressed={filter === item}>{item}<span>{scoped.filter((job) => matchesFilter(job, item)).length}</span></button>)}</div><label className="job-search"><Search size={15} /><input type="search" aria-label="Search jobs" placeholder="Search jobs" value={search} onChange={(event) => setSearch(event.target.value)} /></label></div>
-            <div className="table-scroll"><table><thead><tr><th scope="col">Episode</th><th scope="col">Pipeline stages</th><th scope="col">Status</th><th scope="col">QA score</th><th scope="col" className="actions-heading">Actions</th></tr></thead><tbody>{visible.map((job) => <JobRow key={job.event.job_id} job={job} episode={episodeById.get(job.episode_id)} busy={busy.has(job.event.job_id)} action={(name, selected) => void action(name, selected)} onConsole={setConsoleJob} onDelete={setDeletingJob} />)}</tbody></table></div>
+            <div className="table-scroll"><table><thead><tr><th scope="col">Episode</th><th scope="col">Pipeline stages</th><th scope="col">Status</th><th scope="col">QA score</th><th scope="col" className="actions-heading">Actions</th></tr></thead><tbody>{visible.map((job) => <JobRow key={job.event.job_id} job={job} episode={episodeById.get(job.episode_id)} busy={busy.has(job.event.job_id)} action={(name, selected) => void action(name, selected)} onOpenFolder={(selected) => { void api.openJobFolder(selected.event.job_id).catch((cause) => setError(cause instanceof Error ? cause.message : String(cause))) }} onConsole={setConsoleJob} onDelete={setDeletingJob} />)}</tbody></table></div>
             {!visible.length && <div className="queue-empty">{loading ? <LoaderCircle size={24} className="animate-spin" /> : <ListVideo size={26} />}<strong>{loading ? 'Loading jobs…' : jobs.length ? 'No matching jobs' : 'Your queue is empty'}</strong>{!loading && !jobs.length && <button type="button" className="text-button" onClick={() => setCatalogOpen(true)}>Browse the episode catalog <ChevronRight size={15} /></button>}</div>}
             {visible.length > 0 && <div className="queue-footer">Showing {visible.length} of {scoped.length} jobs<span><i /> Stage updates live</span></div>}
           </div>

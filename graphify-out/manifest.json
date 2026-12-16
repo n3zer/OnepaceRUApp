@@ -410,9 +410,9 @@
     "ast_empty": true
   },
   "apps/desktop/src-tauri/src/main.rs": {
-    "mtime": 1797453123.4513557,
-    "seen": 1797453141.4939907,
-    "ast_hash": "35cf94dd16b8bd6d9729e852288ea8ba",
+    "mtime": 1797454014.9555693,
+    "seen": 1797454121.277615,
+    "ast_hash": "1bee5546e231542f810e01f1add3e443",
     "semantic_hash": ""
   },
   "apps/desktop/src-tauri/src/runner.rs": {
@@ -434,10 +434,10 @@
     "semantic_hash": "ad7bcf491e33fff780b6279381abcf0a"
   },
   "apps/desktop/src/main.tsx": {
-    "mtime": 1797379707.427218,
-    "seen": 1797442976.183382,
-    "ast_hash": "54708a6a490caf347a5287d8290b405d",
-    "semantic_hash": "54708a6a490caf347a5287d8290b405d"
+    "mtime": 1797454015.1910074,
+    "seen": 1797454121.2791247,
+    "ast_hash": "d393806153b182b0d929ca1620ed8914",
+    "semantic_hash": ""
   },
   "apps/desktop/tsconfig.json": {
     "mtime": 1797339524.363457,
