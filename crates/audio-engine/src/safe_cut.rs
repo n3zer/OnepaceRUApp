@@ -248,7 +248,7 @@ impl<'a> DonorEdge<'a> {
         })
     }
 
-    fn nominal_at(self, delta_ms: i64) -> Option<u64> {
+    pub(crate) fn nominal_at(self, delta_ms: i64) -> Option<u64> {
         self.nominal_ms
             .checked_add_signed((delta_ms as f64 * self.pace).round() as i64)
     }
@@ -655,7 +655,7 @@ fn refine_boundary_with_recovery_bounds(
         SILENCE_RMS
     };
     let after_floor = if single_track_after {
-        SINGLE_TRACK_PAUSE_RMS
+        SINGLE_TRACK_RELAXED_PAUSE_RMS
     } else {
         SILENCE_RMS
     };
@@ -663,9 +663,11 @@ fn refine_boundary_with_recovery_bounds(
         && left.tempo_factor >= 1.0005
         && rms(before, 0, 0, SHOULDER_MS).is_some_and(|level| level <= post_phrase_floor)
         && rms(after, 0, 0, SHOULDER_MS).is_some_and(|level| level <= after_floor);
-    // Splits inserted solely to isolate a phrase-level tempo tail have zero source jump.
+    // Splits inserted solely to isolate a phrase-level tail (tempo stretch, L-cut, or vocal isolation) have zero source jump.
     let tempo_split = (left.clamped_tempo_factor() - right.clamped_tempo_factor()).abs() > 1e-4;
-    let contiguous_donor_split = tempo_split
+    let isolated_tail_split = left.isolate_vocals != right.isolate_vocals
+        || (right.isolate_vocals && (right.l_cut_tail_ms > 0 || right.fade_out_ms >= 120));
+    let contiguous_donor_split = (tempo_split || isolated_tail_split)
         && left.track == right.track
         && left.dst_end_ms == right.dst_start_ms
         && matches!(
@@ -693,11 +695,15 @@ fn refine_boundary_with_recovery_bounds(
         && right.fade_in_ms >= 40
         && rms(after, 0, 0, SHOULDER_MS)
             .is_some_and(|level| level <= SINGLE_TRACK_RELAXED_PAUSE_RMS);
+    let faded_isolated_gap_entry = matches!(left.kind, EdlSegmentKind::Gap)
+        && right.isolate_vocals
+        && right.fade_in_ms >= 120;
     if left.l_cut_tail_ms > 0
         || isolated_stretch_pause
         || contiguous_donor_split
         || faded_isolated_gap_tail
         || faded_single_track_gap_entry
+        || faded_isolated_gap_entry
     {
         return CutAssessment {
             original_ms: cut,
@@ -1353,5 +1359,114 @@ mod tests {
             DEFAULT_AUTO_STRETCH_MAX,
         );
         assert!(pass2.issue.is_none(), "expected pass2 to preserve faded gap entry: {pass2:?}");
+    }
+
+    #[test]
+    fn contiguous_donor_split_accepts_isolated_l_cut_at_unit_tempo() {
+        let orig_left = matched(0..2_000, 1_000, None);
+        let mut orig_right = matched(2_000..2_900, 3_000, None);
+        orig_right.isolate_vocals = true;
+        orig_right.l_cut_tail_ms = 300;
+        orig_right.fade_out_ms = 160;
+        let before = audio(&orig_left, 1_500, &[]);
+        let after = audio(&orig_right, 2_500, &[]);
+        let (mut left, mut right) = (orig_left.clone(), orig_right.clone());
+        let check = refine_boundary_with_recovery_bounds(
+            &mut left,
+            &mut right,
+            &before,
+            &after,
+            &[],
+            true,
+            true,
+            true,
+            None,
+            0,
+            0,
+            DEFAULT_AUTO_STRETCH_MAX,
+        );
+        assert!(check.issue.is_none(), "expected unit-tempo isolated split to pass: {check:?}");
+    }
+
+    #[test]
+    fn isolated_stretch_pause_uses_relaxed_right_floor_for_single_track() {
+        let mut orig_left = matched(0..2_000, 1_000, None);
+        orig_left.isolate_vocals = true;
+        orig_left.tempo_factor = 1.0017;
+        let orig_right = matched(2_000..4_000, 5_000, None);
+        // Outgoing edge <= 0.065, incoming edge = 0.0635 (<= 0.065 relaxed threshold, > 0.042).
+        let power: Vec<f64> = std::iter::once(0.0)
+            .chain((0..8_000).map(|ms| {
+                if (2_950..3_060).contains(&ms) {
+                    0.038 * 0.038
+                } else if (4_990..5_060).contains(&ms) {
+                    0.0635 * 0.0635
+                } else {
+                    0.0
+                }
+            }))
+            .scan(0.0, |sum, p| {
+                *sum += p;
+                Some(*sum)
+            })
+            .collect();
+        let shared = Arc::new(power);
+        let before = Some((
+            DonorEdge::new(&orig_left, orig_left.dst_end_ms).unwrap(),
+            AudioWindow {
+                start_ms: 0,
+                power: Arc::clone(&shared),
+            },
+            true,
+        ));
+        let after = Some((
+            DonorEdge::new(&orig_right, orig_right.dst_start_ms).unwrap(),
+            AudioWindow {
+                start_ms: 0,
+                power: shared,
+            },
+            true,
+        ));
+        let (mut left, mut right) = (orig_left.clone(), orig_right.clone());
+        let check = refine_boundary_with_recovery_bounds(
+            &mut left,
+            &mut right,
+            &before,
+            &after,
+            &[],
+            false,
+            true,
+            true,
+            None,
+            0,
+            0,
+            DEFAULT_AUTO_STRETCH_MAX,
+        );
+        assert!(check.issue.is_none(), "expected relaxed right floor to pass: {check:?}");
+    }
+
+    #[test]
+    fn faded_isolated_gap_entry_accepts_vocal_isolated_fade_in() {
+        let mut left = EdlSegment::new(0, 2_000, EdlSegmentKind::Gap);
+        let mut orig_right = matched(2_000..4_500, 10_000, None);
+        orig_right.isolate_vocals = true;
+        orig_right.fade_in_ms = 160;
+        let after = audio(&orig_right, 9_500, &[]);
+        let mut right = orig_right.clone();
+        let check = refine_boundary_with_recovery_bounds(
+            &mut left,
+            &mut right,
+            &None,
+            &after,
+            &[],
+            false,
+            false,
+            true,
+            None,
+            0,
+            0,
+            DEFAULT_AUTO_STRETCH_MAX,
+        );
+        assert!(check.issue.is_none(), "expected isolated gap entry fade to pass: {check:?}");
     }
 }

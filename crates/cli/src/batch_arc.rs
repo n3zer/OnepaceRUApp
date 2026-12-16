@@ -42,7 +42,7 @@ pub(super) struct BatchArcArgs {
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
     limit: Option<u64>,
     /// Maximum concurrent episodes in the pipeline (1 = sequential per episode).
-    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=2))]
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=4))]
     concurrency: u8,
     /// SQLite database path.
     #[arg(long, default_value = "onepace.db")]

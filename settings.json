@@ -5,6 +5,7 @@
   "ffmpeg_path": "C:\\Users\\kiril\\AppData\\Local\\Microsoft\\WinGet\\Packages\\Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe\\ffmpeg-9.1-full_build\\bin\\ffmpeg.exe",
   "ffprobe_path": "C:\\Users\\kiril\\AppData\\Local\\Microsoft\\WinGet\\Packages\\Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe\\ffmpeg-9.1-full_build\\bin\\ffprobe.exe",
   "auto_clean_cache_on_approve": true,
+  "generate_telegram_mp4": true,
   "inference_device": "auto",
   "render_threads": 0,
   "pcm_cache_max_mb": 4096,

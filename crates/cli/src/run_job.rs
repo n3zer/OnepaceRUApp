@@ -60,7 +60,7 @@ pub(super) struct RunJobArgs {
     /// Russian donor audio stream index to use across the selected job's donors.
     #[arg(long, requires = "job_id")]
     donor_ru_stream: Option<u32>,
-    #[arg(long, global = true, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=2))]
+    #[arg(long, global = true, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=4))]
     cpu_limit: u8,
     #[arg(long, global = true, default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..))]
     watchdog_secs: u64,

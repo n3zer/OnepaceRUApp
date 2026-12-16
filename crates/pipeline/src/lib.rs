@@ -280,7 +280,7 @@ impl PipelineManager {
         jobs_root: &Path,
         cpu_limit: usize,
     ) -> Result<Self, PipelineError> {
-        if !(1..=2).contains(&cpu_limit) {
+        if !(1..=4).contains(&cpu_limit) {
             return Err(PipelineError::CpuLimit);
         }
         let queue = queue::Queue::open(database).await?;

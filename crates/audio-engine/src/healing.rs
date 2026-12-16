@@ -194,11 +194,32 @@ async fn heal_outgoing_cut(
         )
     });
     let measured_overhang = measure_speech_overhang(&unsplit_before);
-    let max_stretch_rate = (healing.max_auto_stretch - 1.0).clamp(0.02, 0.25);
-    let min_split_dur = measured_overhang
-        .map(|ms| ((ms as f64 / max_stretch_rate).ceil() as u64).saturating_add(300))
-        .unwrap_or(MIN_PHRASE_MS)
-        .max(MIN_PHRASE_MS);
+    let phrase_overhang = phrases
+        .last()
+        .and_then(|phrase| phrase.timing.end_ms.checked_sub(cut_ms))
+        .filter(|ms| (100..=650).contains(ms));
+    let pre_rms = unsplit_edge.and_then(|e| {
+        let win = AudioWindow {
+            start_ms: 0,
+            power: Arc::clone(&power),
+        };
+        e.effective_at(-(ONSET_SHOULDER_MS as i64))
+            .and_then(|pos| win.rms(pos, ONSET_SHOULDER_MS))
+    });
+    let next_gap_dur = edl
+        .segments
+        .get(seg_index + 1)
+        .filter(|next| matches!(next.kind, EdlSegmentKind::Gap) && next.dst_start_ms == cut_ms)
+        .map(|next| next.dst_end_ms.saturating_sub(next.dst_start_ms));
+    let gap_fallback_tail = if measured_overhang.is_none() && phrase_overhang.is_none() {
+        gap_fallback_overhang(pre_rms, next_gap_dur, healing.max_l_cut_ms)
+    } else {
+        None
+    };
+    let min_split_dur = min_split_duration_for_overhang(
+        measured_overhang.or(phrase_overhang).or(gap_fallback_tail),
+        healing.max_auto_stretch,
+    );
 
     let snapshot = edl.segments.clone();
     let base_split = pick_phrase_split(&seg, &phrases, cut_ms, min_split_dur);
@@ -225,39 +246,16 @@ async fn heal_outgoing_cut(
         )
     });
 
-    let overhang_ms = measured_overhang
-        .or_else(|| measure_speech_overhang(&before))
-        .or_else(|| {
-            phrases
-                .last()
-                .and_then(|phrase| phrase.timing.end_ms.checked_sub(cut_ms))
-                .filter(|ms| (100..=650).contains(ms))
-        });
-    let pre_rms = unsplit_edge.and_then(|e| {
-        let win = AudioWindow {
-            start_ms: 0,
-            power: Arc::clone(&power),
-        };
-        e.effective_at(-(ONSET_SHOULDER_MS as i64))
-            .and_then(|pos| win.rms(pos, ONSET_SHOULDER_MS))
-    });
-    let next_gap_dur = edl
-        .segments
-        .get(target_index + 1)
-        .filter(|next| matches!(next.kind, EdlSegmentKind::Gap) && next.dst_start_ms == cut_ms)
-        .map(|next| next.dst_end_ms.saturating_sub(next.dst_start_ms));
     let mut used_gap_fallback = false;
-    let Some(overhang_ms) = overhang_ms.or_else(|| {
-        let pre = pre_rms?;
-        let gap = next_gap_dur?;
-        let tail = (pre > ONSET_SILENCE_RMS && gap >= 120)
-            .then(|| gap.min(300).min(healing.max_l_cut_ms))
-            .filter(|ms| *ms >= 100);
-        if tail.is_some() {
-            used_gap_fallback = true;
-        }
-        tail
-    }) else {
+    let Some(overhang_ms) = measured_overhang
+        .or_else(|| measure_speech_overhang(&before))
+        .or(phrase_overhang)
+        .or_else(|| {
+            if gap_fallback_tail.is_some() {
+                used_gap_fallback = true;
+            }
+            gap_fallback_tail
+        }) else {
         tracing::info!(
             cut_ms,
             single_track,
@@ -281,6 +279,11 @@ async fn heal_outgoing_cut(
     .ok()
     .flatten();
 
+    let effective_max_l_cut = if next_gap_dur.is_some_and(|gap| gap < 120) {
+        0
+    } else {
+        healing.max_l_cut_ms
+    };
     let mut applied = apply_speech_recovery_with_limits(
         &mut edl.segments[target_index],
         overhang_ms,
@@ -288,7 +291,7 @@ async fn heal_outgoing_cut(
         single_track,
         jp_rms,
         healing.max_auto_stretch,
-        healing.max_l_cut_ms,
+        effective_max_l_cut,
     );
     if !applied && target_index + 1 < edl.segments.len() {
         let next_snapshot = edl.segments[target_index + 1].clone();
@@ -333,6 +336,59 @@ async fn heal_outgoing_cut(
                     healing.max_auto_stretch,
                     alt_track_end,
                 );
+            }
+        } else if matches!(next_snapshot.kind, EdlSegmentKind::Gap)
+            && target_index + 2 < edl.segments.len()
+        {
+            let gap_dur = next_snapshot.dst_end_ms.saturating_sub(next_snapshot.dst_start_ms);
+            let next_match = edl.segments[target_index + 2].clone();
+            if next_snapshot.dst_start_ms == cut_ms
+                && gap_dur < MAX_OVERLAP_MS
+                && next_match.dst_start_ms == next_snapshot.dst_end_ms
+                && matches!(next_match.kind, EdlSegmentKind::Match { .. })
+            {
+                let cur_seg = &edl.segments[target_index];
+                let left_dur = cur_seg.dst_end_ms.saturating_sub(cur_seg.dst_start_ms);
+                let max_stretch_rate = (healing.max_auto_stretch - 1.0).clamp(0.02, 0.25);
+                let max_stretch_absorb = (max_stretch_rate * left_dur as f64).floor() as u64;
+                let overlap_needed = overhang_ms
+                    .saturating_sub(max_stretch_absorb)
+                    .max(gap_dur.saturating_add(40))
+                    .min(MAX_OVERLAP_MS);
+                let alt_track = 1_u8.saturating_sub(cur_seg.track);
+                let alt_end = track_end_before(&edl.segments, target_index + 2, alt_track);
+                let next_on_alt = track_start_after(&edl.segments, target_index + 2, alt_track);
+                let next_on_cur = track_start_after(&edl.segments, target_index + 2, cur_seg.track);
+                if alt_end <= next_match.dst_start_ms
+                    && next_match.dst_end_ms <= next_on_alt
+                    && cut_ms + overlap_needed <= next_on_cur
+                    && let Some(new_src_end) = edge.and_then(|e| e.nominal_at(overhang_ms as i64))
+                {
+                    let new_dst_dur = left_dur.saturating_add(overlap_needed);
+                    let required_tempo =
+                        (left_dur.saturating_add(overhang_ms)) as f64 / new_dst_dur as f64;
+                    if required_tempo <= healing.max_auto_stretch {
+                        let overlap_into_next =
+                            (cut_ms + overlap_needed).saturating_sub(next_match.dst_start_ms);
+                        let (fade_out, fade_in) = asymmetric_overlap_fades(overlap_into_next);
+                        edl.segments.remove(target_index + 1);
+                        let left_seg = &mut edl.segments[target_index];
+                        left_seg.dst_end_ms = cut_ms + overlap_needed;
+                        left_seg.tempo_factor = core_types::clamp_segment_tempo(required_tempo);
+                        left_seg.isolate_vocals = true;
+                        left_seg.fade_out_ms = left_seg.fade_out_ms.max(fade_out);
+                        if let EdlSegmentKind::Match { src_end_ms, .. } = &mut left_seg.kind {
+                            *src_end_ms = new_src_end;
+                        }
+                        let right_seg = &mut edl.segments[target_index + 1];
+                        right_seg.track = alt_track;
+                        right_seg.fade_in_ms = right_seg.fade_in_ms.max(fade_in);
+                        if single_track && alt_track == 1 {
+                            right_seg.isolate_vocals = true;
+                        }
+                        applied = true;
+                    }
+                }
             }
         }
     }
@@ -683,6 +739,26 @@ async fn heal_incoming_cut(
         return Ok(true);
     }
 
+    if prev_is_gap && single_track {
+        let seg_snap = edl.segments[seg_index].clone();
+        let seg_dur = seg_snap.dst_end_ms.saturating_sub(seg_snap.dst_start_ms);
+        if seg_dur >= 3_500 && !seg_snap.isolate_vocals && (seg_snap.tempo_factor - 1.0).abs() <= 1e-4 {
+            let candidate = cut_ms + 2_500;
+            let split_at = snap_split_to_donor_pause(
+                &seg_snap,
+                candidate,
+                seg_snap.dst_end_ms,
+                &power,
+                single_track,
+                MIN_PHRASE_MS,
+            );
+            let _ = split_segment_at(&mut edl.segments, seg_index, split_at);
+        }
+        edl.segments[seg_index].isolate_vocals = true;
+        edl.segments[seg_index].fade_in_ms = edl.segments[seg_index].fade_in_ms.max(160);
+        return Ok(true);
+    }
+
     let _ = JP_QUIET_SPEECH_RMS;
     Ok(false)
 }
@@ -849,6 +925,31 @@ fn split_segment_at(segments: &mut Vec<EdlSegment>, index: usize, split_dst_ms: 
     true
 }
 
+fn gap_fallback_overhang(
+    pre_rms: Option<f64>,
+    next_gap_dur: Option<u64>,
+    max_l_cut_ms: u64,
+) -> Option<u64> {
+    let pre = pre_rms.filter(|rms| *rms > ONSET_SILENCE_RMS)?;
+    let _ = pre;
+    let gap = next_gap_dur?;
+    if gap >= 120 {
+        Some(gap.min(300).min(max_l_cut_ms)).filter(|ms| *ms >= 100)
+    } else if gap > 0 {
+        Some(200.min(max_l_cut_ms.max(200))).filter(|ms| *ms >= 100)
+    } else {
+        None
+    }
+}
+
+fn min_split_duration_for_overhang(planned_overhang: Option<u64>, max_auto_stretch: f64) -> u64 {
+    let max_stretch_rate = (max_auto_stretch - 1.0).clamp(0.02, 0.25);
+    planned_overhang
+        .map(|ms| ((ms as f64 / max_stretch_rate).ceil() as u64).saturating_add(300))
+        .unwrap_or(MIN_PHRASE_MS)
+        .max(MIN_PHRASE_MS)
+}
+
 fn last_phrase_caption(phrases: &[Phrase], from_ms: u64) -> Option<String> {
     let joined: Vec<&str> = phrases
         .iter()
@@ -888,5 +989,14 @@ mod tests {
         };
         assert_eq!(src_end_ms, 67_500);
         assert_eq!(src_start_ms, 67_500);
+    }
+
+    #[test]
+    fn gap_fallback_handles_micro_gaps_and_sizes_min_split_before_phrase_split() {
+        assert_eq!(gap_fallback_overhang(Some(0.09), Some(37), 450), Some(200));
+        assert_eq!(gap_fallback_overhang(Some(0.067), Some(2_496), 450), Some(300));
+        assert_eq!(gap_fallback_overhang(Some(0.01), Some(2_496), 450), None);
+        let min_dur = min_split_duration_for_overhang(Some(300), 1.13);
+        assert!(min_dur >= 2_608, "expected >= 2608 ms for 300 ms tail, got {min_dur}");
     }
 }
