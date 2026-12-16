@@ -8,7 +8,8 @@ use super::{
 };
 use crate::fingerprint::FrameFingerprint;
 
-const MASK_BRIDGE_US: u64 = 3_000_000;
+pub(super) const MASK_BRIDGE_US: u64 = 3_000_000;
+const MISMATCH_BRIDGE_US: u64 = 250_000;
 const MAX_ACTIVE: usize = 64;
 const PATH_BEAM: usize = 64;
 
@@ -20,7 +21,7 @@ pub(super) struct Timeline {
 
 impl Timeline {
     pub fn new(frames: &[FrameFingerprint]) -> Result<Self, MatchError> {
-        let ticks: Vec<i128> = frames
+        let mut ticks: Vec<i128> = frames
             .iter()
             .map(|frame| {
                 let pts = frame.pkt_pts_time;
@@ -33,8 +34,15 @@ impl Timeline {
                 )
             })
             .collect::<Result<_, _>>()?;
-        if ticks.is_empty() || ticks.windows(2).any(|pair| pair[1] <= pair[0]) {
+        if ticks.is_empty() || ticks.windows(2).any(|pair| pair[1] + 50_000 < pair[0]) {
             return Err(MatchError::InvalidTimeline);
+        }
+        // Millisecond MKV timebases can quantize adjacent frames onto the same tick;
+        // nudge equal/micro-jitter frames forward by 1 us to keep timeline bounds strict.
+        for i in 1..ticks.len() {
+            if ticks[i] <= ticks[i - 1] {
+                ticks[i] = ticks[i - 1] + 1;
+            }
         }
         // EDL times are unsigned. Only a negative source origin needs translation.
         let origin = ticks[0].min(0);
@@ -164,9 +172,12 @@ impl Search<'_> {
             let mut next = Vec::with_capacity(row.hits.len());
             let mut continued = vec![false; active.len()];
             for hit in row.hits {
-                let anchor = row
-                    .anchor_distance
-                    .is_some_and(|distance| hit.distance <= distance);
+                let changed_ref = frame == 0
+                    || self.reference_hashes[frame - 1] != self.reference_hashes[frame];
+                let anchor = changed_ref
+                    && row
+                        .anchor_distance
+                        .is_some_and(|distance| hit.distance <= distance);
                 let previous = active
                     .iter()
                     .enumerate()
@@ -193,7 +204,11 @@ impl Search<'_> {
                 }
             }
             for (index, run) in active.drain(..).enumerate() {
-                if can_wait[index] {
+                let brief_mismatch = !continued[index]
+                    && run.support >= 8
+                    && run.anchors >= 3
+                    && time.saturating_sub(self.reference.bounds[run.end]) <= MISMATCH_BRIDGE_US;
+                if can_wait[index] || brief_mismatch {
                     next.push(run);
                 } else if !continued[index] {
                     emit(&mut completed, run);

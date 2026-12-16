@@ -15,6 +15,36 @@ fn manifest_checkpoint(job: &QueuedJob) -> ManifestCheckpoint {
 }
 
 #[tokio::test]
+async fn deleting_a_job_is_scoped_to_its_queue_entry_and_rejects_active_work() {
+    let (_temp, _db, manager) = fixture().await;
+    let selected = manager.enqueue(request(&["ep-1"], 0)).await.unwrap();
+    let other = manager.enqueue(request(&["ep-1"], 0)).await.unwrap();
+    let id = &selected.job_ids[0];
+    let scope = RunScope::Job(id.clone());
+    let job = manager.queue.ready(&scope).await.unwrap().remove(0);
+    let claim = manager.queue.claim(&job).await.unwrap().unwrap();
+    assert!(matches!(
+        manager.delete_job(id).await,
+        Err(PipelineError::DeleteActiveJob)
+    ));
+
+    manager
+        .queue
+        .finish(&claim, Ok(StageOutcome::Advance(Vec::new())))
+        .await
+        .unwrap();
+    manager.queue.sync_manifest(id).await.unwrap();
+    manager.delete_job(id).await.unwrap();
+
+    let remaining = manager.jobs(&RunScope::All).await.unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].event.job_id, other.job_ids[0]);
+    assert!(job.manifest_path.is_file());
+    assert!(manager.queue.claim(&job).await.unwrap().is_none());
+    assert!(manager.enqueue(request(&["ep-1"], 0)).await.is_ok());
+}
+
+#[tokio::test]
 async fn replays_a_manifest_after_crash_between_commit_and_rename() {
     let (temp, db, manager) = fixture().await;
     let batch = manager.enqueue(request(&["ep-1"], 0)).await.unwrap();
@@ -499,4 +529,24 @@ async fn active_pause_checkpoints_and_active_cancel_interrupts_the_stage() {
         (jobs[1].event.stage, jobs[1].event.queue_state),
         (Stage::Download, QueueState::Cancelled)
     );
+}
+
+#[test]
+fn verdict_from_audit_promotes_only_when_risky_cuts_drop_to_zero() {
+    assert!(matches!(
+        verdict_from_audit(93, 0, true),
+        FinalVerdict::AutoApprove
+    ));
+    assert!(matches!(
+        verdict_from_audit(95, 1, true),
+        FinalVerdict::NeedsReview
+    ));
+    assert!(matches!(
+        verdict_from_audit(86, 0, true),
+        FinalVerdict::NeedsReview
+    ));
+    assert!(matches!(
+        verdict_from_audit(69, 0, true),
+        FinalVerdict::Failed
+    ));
 }

@@ -1,8 +1,9 @@
 use std::{
-    collections::{BTreeMap, HashSet},
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet, HashSet},
     fs, io,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -12,7 +13,7 @@ use audio_engine::{
     assembly::{AssemblyOptions, FINAL_MKV_FILE},
     safe_cut::{SAFE_CUT_EDL_FILE, SAFE_CUT_QA_FILE},
 };
-use core_types::{AudioOffsetReport, Edl, EdlSegmentKind, JobStatus, Manifest, QaIssue, QaVerdict};
+use core_types::{AudioOffsetReport, Edl, EdlSegment, EdlSegmentKind, JobStatus, Manifest, QaIssue, QaVerdict};
 use fetcher::{
     CacheLease, DonorCatalog, DonorDownloadOptions, DonorDownloader, DonorProvider, DonorRelease,
     DownloadProgress, EpisodeRegistry, MediaCacheError, MediaCacheManager, OnePaceArchive,
@@ -54,6 +55,7 @@ struct JobLeases {
 pub(super) struct LocalRunner {
     root: PathBuf,
     repository: Repository,
+    settings: Arc<crate::settings::SettingsManager>,
     cache: OnceCell<MediaCacheManager>,
     leases: Mutex<BTreeMap<String, JobLeases>>,
 }
@@ -62,6 +64,8 @@ pub(super) struct LocalRunner {
 struct Source {
     one_pace: PathBuf,
     donor: PathBuf,
+    #[serde(default)]
+    donors: Vec<PathBuf>,
     studio: Option<String>,
     reference_audio_stream: Option<u32>,
     donor_ru_stream: Option<u32>,
@@ -75,10 +79,15 @@ enum JobSourcesFile {
 }
 
 impl LocalRunner {
-    pub fn new(root: PathBuf, repository: Repository) -> Self {
+    pub fn new(
+        root: PathBuf,
+        repository: Repository,
+        settings: Arc<crate::settings::SettingsManager>,
+    ) -> Self {
         Self {
             root,
             repository,
+            settings,
             cache: OnceCell::new(),
             leases: Mutex::new(BTreeMap::new()),
         }
@@ -111,7 +120,7 @@ impl LocalRunner {
             .get_or_try_init(|| async {
                 let cache_dir = std::env::var_os("ONEPACE_CACHE_DIR")
                     .map(PathBuf::from)
-                    .unwrap_or_else(|| self.root.join("cache"));
+                    .unwrap_or_else(|| self.settings.cache_dir());
                 MediaCacheManager::open(&cache_dir, self.repository.clone())
                     .await
                     .map_err(anyhow::Error::from)
@@ -130,6 +139,7 @@ impl LocalRunner {
                 validate_studio(source.studio.as_deref(), &job.studio)?;
                 source.one_pace = dir.join(source.one_pace);
                 source.donor = dir.join(source.donor);
+                source.donors = source.donors.into_iter().map(|p| dir.join(p)).collect();
                 return Ok(Some(source));
             }
         }
@@ -142,6 +152,7 @@ impl LocalRunner {
         validate_studio(source.studio.as_deref(), &job.studio)?;
         source.one_pace = self.root.join(source.one_pace);
         source.donor = self.root.join(source.donor);
+        source.donors = source.donors.into_iter().map(|p| self.root.join(p)).collect();
         Ok(Some(source))
     }
 
@@ -397,6 +408,9 @@ impl LocalRunner {
         progress: &StageProgress,
         tools: &MediaTools,
     ) -> Result<StageOutcome> {
+        let mut resolved = job.clone();
+        resolved.manifest_path = super::resolve_manifest_path(&self.root, &job.manifest_path);
+        let job = &resolved;
         let dir = super::job_dir(job)?;
         fs::create_dir_all(dir)?;
         let now = chrono::Utc::now();
@@ -437,18 +451,27 @@ impl LocalRunner {
         }
 
         if stage == Stage::Download {
-            if local_source.is_some() {
+            if let Some(source) = local_source.as_ref() {
                 tracing::info!("Checking configured local media");
-                for key in ["one_pace", "donor"] {
-                    let path = manifest
-                        .source_paths
-                        .get(key)
-                        .context("Missing local media source")?;
+                let mut check_paths: Vec<&PathBuf> = vec![&source.one_pace, &source.donor];
+                for extra in &source.donors {
+                    check_paths.push(extra);
+                }
+                for path in check_paths {
                     if !path.is_file() {
                         bail!("Media file is unavailable at {}", path.display());
                     }
                 }
-                manifest.metadata.remove("donors");
+                let primary_donor = source.donors.first().unwrap_or(&source.donor).clone();
+                manifest.source_paths.insert("donor".into(), primary_donor);
+                if !source.donors.is_empty() {
+                    manifest
+                        .metadata
+                        .insert("donors".into(), serde_json::to_value(&source.donors)?);
+                } else {
+                    manifest.metadata.remove("donors");
+                }
+                manifest.metadata.remove(pipeline::SELF_HEAL_METADATA_KEY);
                 manifest.metadata.remove("leased_donor_episodes");
                 progress.report(100.0);
                 write_download_checkpoint(dir, &job.manifest_path, &mut manifest, job, 100.0)?;
@@ -462,7 +485,7 @@ impl LocalRunner {
         self.ensure_cached_leases(job, &manifest).await?;
 
         let source = |key| {
-            manifest.source_paths.get(key).cloned().with_context(|| {
+            manifest.source_paths.get(key).map(|path| core_types::resolve_job_file(dir, path)).with_context(|| {
                 format!(
                     "Add local media for {} to {}",
                     job.episode_id,
@@ -481,11 +504,7 @@ impl LocalRunner {
         };
         let reference_override = index("reference_audio_stream");
         let russian_override = index("donor_ru_stream");
-        let raw_edl = manifest
-            .artifacts
-            .get("edl")
-            .cloned()
-            .unwrap_or_else(|| dir.join(EDL_FILE));
+        let raw_edl = super::raw_edl_path(dir, Some(&manifest));
 
         let outcome = match stage {
             Stage::Download => unreachable!("handled above"),
@@ -511,13 +530,18 @@ impl LocalRunner {
             }
             Stage::Match => {
                 tracing::info!("Extracting fingerprints and matching frames");
-                let donors = manifest
+                let mut donors = manifest
                     .metadata
                     .get("donors")
                     .and_then(|value| serde_json::from_value::<Vec<PathBuf>>(value.clone()).ok())
                     .filter(|paths| !paths.is_empty())
                     .unwrap_or_else(|| vec![donor]);
-                let output = matcher::matching::match_media(
+                let preferred_studio = manifest
+                    .metadata
+                    .get("studio")
+                    .and_then(|value| value.as_str())
+                    .map(str::to_string);
+                let mut output = matcher::matching::match_media(
                     &FingerprintExtractor {
                         ffmpeg: tools.path("ffmpeg"),
                         ..Default::default()
@@ -528,6 +552,36 @@ impl LocalRunner {
                     matcher::matching::MatchOptions::default(),
                 )
                 .await?;
+                if let Some(extra_donors) = desktop_neighbor_donors(
+                    &output.qa,
+                    &output.edl,
+                    &donors,
+                    preferred_studio.as_deref(),
+                ) {
+                    donors = extra_donors;
+                    manifest
+                        .metadata
+                        .insert("donors".into(), serde_json::to_value(&donors)?);
+                    output = matcher::matching::match_media(
+                        &FingerprintExtractor {
+                            ffmpeg: tools.path("ffmpeg"),
+                            ..Default::default()
+                        },
+                        &reference,
+                        &donors,
+                        dir,
+                        matcher::matching::MatchOptions::default(),
+                    )
+                    .await?;
+                }
+                let ducking = self.settings.snapshot().default_ducking_db;
+                if (ducking - core_types::DEFAULT_DUCKING_DB).abs() > 1e-4 {
+                    for segment in &mut output.edl.segments {
+                        segment.ducking_db = ducking;
+                    }
+                    let edl_bytes = serde_json::to_vec_pretty(&output.edl)?;
+                    super::write_atomic(dir, &dir.join(EDL_FILE), &edl_bytes)?;
+                }
                 manifest.artifacts.insert("edl".into(), dir.join(EDL_FILE));
                 manifest
                     .artifacts
@@ -542,7 +596,8 @@ impl LocalRunner {
             Stage::Calibrate | Stage::BuildAudio => {
                 let document: super::EditableEdl =
                     read_json(&raw_edl)?.context("The matcher EDL is unavailable")?;
-                let edl = document.edl;
+                let mut edl = document.edl;
+                edl.resolve_donors(dir);
                 let ingest: IngestReport = read_json(&dir.join(INGEST_QA_FILE))?
                     .context("The ingest report is unavailable")?;
                 let mut media = CalibrationOptions {
@@ -605,28 +660,139 @@ impl LocalRunner {
                         ("build_audio_edl".into(), refined),
                         ("safe_cut_qa".into(), dir.join(SAFE_CUT_QA_FILE)),
                         ("final_mkv".into(), output.final_mkv),
-                        ("telegram_mp4".into(), output.telegram_mp4),
                     ]);
+                    if let Some(tg) = output.telegram_mp4 {
+                        manifest.artifacts.insert("telegram_mp4".into(), tg);
+                    } else {
+                        manifest.artifacts.remove("telegram_mp4");
+                    }
                     StageOutcome::Advance(Vec::new())
                 }
             }
             Stage::Audit => {
                 tracing::info!("Checking media integrity and audio quality");
-                let edl: Edl = read_json(&dir.join(SAFE_CUT_EDL_FILE))?
+                let active_settings = self.settings.snapshot();
+                let min_auto_score = active_settings.auto_approve_min_score.round() as u8;
+                let mut edl: Edl = read_json(&dir.join(SAFE_CUT_EDL_FILE))?
                     .context("The refined EDL is unavailable")?;
-                let safe_cuts = read_json(&dir.join(SAFE_CUT_QA_FILE))?;
-                let report = qa_auditor::audit::audit(
+                let safe_cuts: Option<audio_engine::safe_cut::SafeCutReport> =
+                    read_json(&dir.join(SAFE_CUT_QA_FILE))?;
+                let audit_options = AuditOptions {
+                    ffmpeg: tools.path("ffmpeg"),
+                    ffprobe: tools.path("ffprobe"),
+                    auto_approve_min_score: min_auto_score,
+                    ..Default::default()
+                };
+                let mut report = qa_auditor::audit::audit(
                     &dir.join(FINAL_MKV_FILE),
-                    &edl,
+                    &audit_timeline(&edl),
                     safe_cuts.as_ref(),
                     dir,
-                    &AuditOptions {
-                        ffmpeg: tools.path("ffmpeg"),
-                        ffprobe: tools.path("ffprobe"),
-                        ..Default::default()
-                    },
+                    &audit_options,
                 )
                 .await?;
+                let already_healed = manifest
+                    .metadata
+                    .get(pipeline::SELF_HEAL_METADATA_KEY)
+                    .and_then(|value| value.as_bool())
+                    .unwrap_or(false);
+                if active_settings.enable_self_healing
+                    && !already_healed
+                    && report.critical_risky_cuts > 0
+                {
+                    let targets = report.critical_cut_timestamps();
+                    let raw_doc: Option<super::EditableEdl> = read_json(&raw_edl)?;
+                    let ingest: Option<IngestReport> = read_json(&dir.join(INGEST_QA_FILE))?;
+                    let offset: Option<AudioOffsetReport> = read_json(&dir.join(OFFSET_QA_FILE))?;
+                    if !targets.is_empty()
+                        && let Some(mut doc) = raw_doc
+                    {
+                        manifest.metadata.insert(
+                            pipeline::SELF_HEAL_METADATA_KEY.into(),
+                            serde_json::Value::Bool(true),
+                        );
+                        let mut media = CalibrationOptions {
+                            ffmpeg: tools.path("ffmpeg"),
+                            ffprobe: tools.path("ffprobe"),
+                            watchdog: WATCHDOG,
+                            reference_japanese_stream: reference_override
+                                .or_else(|| ingest.as_ref()?.audio.reference_japanese_stream),
+                            ..Default::default()
+                        };
+                        for segment in &doc.edl.segments {
+                            if let EdlSegmentKind::Match { donor_file, .. } = &segment.kind {
+                                let known = ingest
+                                    .as_ref()
+                                    .is_some_and(|item| *donor_file == item.donor.path);
+                                media.donor_streams.entry(donor_file.clone()).or_insert(
+                                    DonorStreams {
+                                        russian: russian_override.or_else(|| {
+                                            ingest
+                                                .as_ref()?
+                                                .audio
+                                                .donor_russian_stream
+                                                .filter(|_| known)
+                                        }),
+                                        japanese: ingest.as_ref().and_then(|item| {
+                                            item.audio.donor_japanese_stream.filter(|_| known)
+                                        }),
+                                    },
+                                );
+                            }
+                        }
+                        let healing_opts = audio_engine::healing::HealingOptions {
+                            enable_self_healing: active_settings.enable_self_healing,
+                            max_auto_stretch: f64::from(active_settings.max_auto_stretch),
+                            max_l_cut_ms: active_settings.max_l_cut_ms,
+                        };
+                        if let Some(healed) = Box::pin(audio_engine::healing::heal_risky_cuts_with_options(
+                            dir,
+                            &edl,
+                            &reference,
+                            &targets,
+                            &self.settings.models_dir(),
+                            &media,
+                            &healing_opts,
+                        ))
+                        .await?
+                        {
+                            tracing::info!("Self-healing updated EDL; re-running audio assembly and QA");
+                            let (refined_edl, new_safe_cuts) =
+                                Box::pin(audio_engine::safe_cut::refine_cuts_with_fixed_boundaries(
+                                    &healed,
+                                    &reference,
+                                    &media,
+                                    &BTreeSet::new(),
+                                ))
+                                .await?;
+                            let _ = &mut doc;
+                            super::write_json_atomic(dir, &dir.join(SAFE_CUT_EDL_FILE), &refined_edl)?;
+                            super::write_json_atomic(dir, &dir.join(SAFE_CUT_QA_FILE), &new_safe_cuts)?;
+                            Box::pin(audio_engine::assembly::assemble(
+                                &refined_edl,
+                                &reference,
+                                offset.as_ref(),
+                                dir,
+                                &AssemblyOptions {
+                                    media,
+                                    ..Default::default()
+                                },
+                            ))
+                            .await?;
+                            Box::pin(write_edl_visuals(&refined_edl, &reference, dir, &mut manifest, tools))
+                                .await;
+                            edl = refined_edl;
+                            report = Box::pin(qa_auditor::audit::audit(
+                                &dir.join(FINAL_MKV_FILE),
+                                &audit_timeline(&edl),
+                                Some(&new_safe_cuts),
+                                dir,
+                                &audit_options,
+                            ))
+                            .await?;
+                        }
+                    }
+                }
                 manifest
                     .artifacts
                     .insert("report".into(), dir.join(REPORT_FILE));
@@ -656,21 +822,32 @@ impl LocalRunner {
                     .remove("approve_after_rebuild")
                     .and_then(|value| value.as_bool())
                     .unwrap_or(false);
-                let verdict = match report.verdict {
-                    JobStatus::AutoApprove => FinalVerdict::AutoApprove,
-                    JobStatus::NeedsReview if approve_after => {
+                let mut verdict = pipeline::verdict_from_audit_with_min_score(
+                    u8::from(report.quality_score),
+                    report.critical_risky_cuts,
+                    report.container_ok,
+                    min_auto_score,
+                );
+                if matches!(verdict, FinalVerdict::NeedsReview) && approve_after {
+                    verdict = FinalVerdict::AutoApprove;
+                }
+                if matches!(verdict, FinalVerdict::AutoApprove) {
+                    if approve_after {
                         manifest
                             .metadata
                             .insert("approved".into(), serde_json::Value::Bool(true));
-                        FinalVerdict::AutoApprove
                     }
-                    JobStatus::NeedsReview => FinalVerdict::NeedsReview,
-                    _ => FinalVerdict::Failed,
-                };
-                if matches!(verdict, FinalVerdict::AutoApprove) && approve_after {
-                    manifest
-                        .metadata
-                        .insert("approved".into(), serde_json::Value::Bool(true));
+                    let catalog = self.repository.list_episodes_with_progress().await.unwrap_or_default();
+                    if let Err(error) = crate::settings::post_approve_housekeeping(
+                        &self.root,
+                        dir,
+                        &job.episode_id,
+                        &job.studio,
+                        &catalog,
+                        &active_settings,
+                    ) {
+                        tracing::warn!(%error, "Post-approval library export/cleanup hit a warning");
+                    }
                 }
                 StageOutcome::Finish(verdict, issues)
             }
@@ -721,9 +898,71 @@ impl StageRunner for LocalRunner {
         }).await;
         if matches!(&result, Ok(StageOutcome::Finish(_, _)) | Err(_)) {
             self.release_leases(&job_id);
+            if job.event.stage == Stage::Audit || result.is_err() {
+                audio_engine::media::clear_episode_caches();
+            }
         }
         result
     }
+}
+
+/// The auditor measures single-lane coverage and rendered audio around each boundary.
+fn audit_timeline(edl: &Edl) -> Cow<'_, Edl> {
+    if edl.segments.iter().all(|segment| segment.track == 0) {
+        return Cow::Borrowed(edl);
+    }
+    let mut events: BTreeMap<u64, Vec<(usize, bool)>> = BTreeMap::new();
+    events.entry(edl.duration_ms()).or_default();
+    for (index, segment) in edl.segments.iter().enumerate() {
+        if matches!(segment.kind, EdlSegmentKind::Match { .. }) {
+            events.entry(segment.dst_start_ms).or_default().push((index, true));
+            events.entry(segment.dst_end_ms).or_default().push((index, false));
+        }
+    }
+    let mut segments = Vec::new();
+    let mut active = BTreeSet::new();
+    let mut previous = 0;
+    for (time, changes) in events {
+        if previous < time {
+            let kind = active.first().map_or(EdlSegmentKind::Gap, |&index: &usize| {
+                edl.segments[index].kind.clone()
+            });
+            segments.push(EdlSegment::new(previous, time, kind));
+        }
+        for (index, starts) in changes {
+            if starts {
+                active.insert(index);
+            } else {
+                active.remove(&index);
+            }
+        }
+        previous = time;
+    }
+    Cow::Owned(Edl { segments })
+}
+
+#[cfg(test)]
+#[test]
+fn audit_timeline_counts_overlapping_matches_once() {
+    let make_clip = |start, end, track| {
+        let mut segment = EdlSegment::new(start, end, EdlSegmentKind::Match {
+            donor_file: "donor.mkv".into(), src_start_ms: 0, src_end_ms: end - start,
+            confidence: 1.0, avg_hamming: 0.0, manual_offset_ms: None,
+        });
+        segment.track = track;
+        segment
+    };
+    let original = Edl { segments: vec![
+        make_clip(100, 500, 0), make_clip(300, 600, 1),
+        EdlSegment::new(600, 800, EdlSegmentKind::Gap),
+    ] };
+    let audit = audit_timeline(&original);
+    assert!(audit.first_invalid_segment().is_none());
+    assert_eq!(audit.duration_ms(), 800);
+    let coverage: u64 = audit.segments.iter()
+        .filter(|segment| matches!(segment.kind, EdlSegmentKind::Match { .. }))
+        .map(|segment| segment.dst_end_ms - segment.dst_start_ms).sum();
+    assert_eq!(coverage, 500);
 }
 
 async fn write_edl_visuals(
@@ -898,4 +1137,53 @@ pub(super) fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error).with_context(|| format!("Could not read {}", path.display())),
     }
+}
+
+fn desktop_neighbor_donors(
+    qa: &core_types::StageQa,
+    edl: &Edl,
+    donors: &[PathBuf],
+    preferred_studio: Option<&str>,
+) -> Option<Vec<PathBuf>> {
+    if donors.is_empty() || qa.metrics.get("coverage_pct").copied().unwrap_or(100.0) >= 90.0 {
+        return None;
+    }
+    let has_large_gap = edl.segments.iter().any(|seg| {
+        matches!(seg.kind, EdlSegmentKind::Gap)
+            && seg.dst_end_ms.saturating_sub(seg.dst_start_ms) >= 60_000
+    });
+    if !has_large_gap {
+        return None;
+    }
+    let orig_nums: Vec<u32> = donors
+        .iter()
+        .flat_map(|path| pipeline::pairing::parse_donor_filename(path).0)
+        .collect();
+    let (min_ep, max_ep) = (*orig_nums.iter().min()?, *orig_nums.iter().max()?);
+    let candidates = pipeline::pairing::scan_video_files(donors[0].parent()?).ok()?;
+    let mut expanded = donors.to_vec();
+    for target in [min_ep.checked_sub(1), Some(max_ep + 1)].into_iter().flatten() {
+        let mut best: Option<(u8, PathBuf)> = None;
+        for cand in &candidates {
+            if expanded.contains(cand) {
+                continue;
+            }
+            let (eps, studio) = pipeline::pairing::parse_donor_filename(cand);
+            if !eps.contains(&target) {
+                continue;
+            }
+            let score = match (preferred_studio, studio.as_deref()) {
+                (Some(want), Some(have)) if want.eq_ignore_ascii_case(have) => 2,
+                (_, None) => 1,
+                _ => 0,
+            };
+            if best.as_ref().is_none_or(|(b, _)| score > *b) {
+                best = Some((score, cand.clone()));
+            }
+        }
+        if let Some((_, chosen)) = best {
+            expanded.push(chosen);
+        }
+    }
+    (expanded.len() > donors.len()).then_some(expanded)
 }

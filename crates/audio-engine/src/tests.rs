@@ -1,13 +1,12 @@
 use core_types::EdlSegment;
-use tokio::process::Command;
 
 use super::*;
 
 fn matched(start: u64, end: u64, donor: &Path, confidence: f64) -> EdlSegment {
-    EdlSegment {
-        dst_start_ms: start,
-        dst_end_ms: end,
-        kind: EdlSegmentKind::Match {
+    EdlSegment::new(
+        start,
+        end,
+        EdlSegmentKind::Match {
             donor_file: donor.to_owned(),
             src_start_ms: start,
             src_end_ms: end,
@@ -15,7 +14,7 @@ fn matched(start: u64, end: u64, donor: &Path, confidence: f64) -> EdlSegment {
             avg_hamming: 1.0,
             manual_offset_ms: None,
         },
-    }
+    )
 }
 
 #[test]
@@ -207,7 +206,7 @@ async fn calibrates_real_media_and_writes_ten_second_stereo_samples() {
     let mut russian = vec![0; delay];
     russian.extend((0..samples.len()).map(|i| (8000.0 * (i as f32 * 0.2).sin()) as i16));
     wav(&shifted_ru, &russian);
-    let status = Command::new("ffmpeg")
+    let status = media::tool_command(Path::new("ffmpeg"))
         .args(["-v", "error", "-i"])
         .arg(&shifted_jp)
         .arg("-i")
@@ -266,7 +265,7 @@ async fn calibrates_real_media_and_writes_ten_second_stereo_samples() {
         assert!((parsed.offset_ms - measured.offset_ms).abs() < 1e-9);
     }
     for filename in AB_FILES {
-        let output = Command::new("ffprobe")
+        let output = media::tool_command(Path::new("ffprobe"))
             .args([
                 "-v",
                 "error",
@@ -289,7 +288,7 @@ async fn calibrates_real_media_and_writes_ten_second_stereo_samples() {
             .unwrap();
         assert!((9.98..10.2).contains(&duration), "{duration}");
     }
-    let pcm = Command::new("ffmpeg")
+    let pcm = media::tool_command(Path::new("ffmpeg"))
         .args(["-v", "error", "-i"])
         .arg(path(AB_FILES[0]))
         .args(["-t", "1", "-f", "s16le", "pipe:1"])

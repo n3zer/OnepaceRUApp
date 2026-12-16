@@ -276,8 +276,13 @@ impl TorrentDownloader {
                 sub_folder: Some(TORRENT_FOLDER.into()),
                 ..Default::default()
             };
+            let lookup_timeout = if matches!(source.scheme(), "http" | "https") {
+                self.watchdog_timeout.min(Duration::from_secs(12))
+            } else {
+                self.watchdog_timeout
+            };
             match time::timeout(
-                self.watchdog_timeout,
+                lookup_timeout,
                 session.add_torrent(AddTorrent::from_url(source.as_str()), Some(options)),
             )
             .await
@@ -285,7 +290,7 @@ impl TorrentDownloader {
                 Ok(Ok(AddTorrentResponse::ListOnly(listing))) => return Ok(listing),
                 Ok(Ok(_)) => return Err(anyhow!("torrent did not return a file listing").into()),
                 Ok(Err(error)) => last_error = error.into(),
-                Err(_) => last_error = DownloadError::Stalled(self.watchdog_timeout),
+                Err(_) => last_error = DownloadError::Stalled(lookup_timeout),
             }
         }
         Err(last_error)

@@ -24,7 +24,7 @@ pub const MIN_ENTROPY: f32 = 16.0;
 
 // Crop 8% from each edge, rounded inward to a whole pixel. Convert to gray first
 // so chroma subsampling doesn't round the crop dimensions.
-const FILTER: &str = "format=gray,crop=iw-2*floor(iw*0.08):ih-2*floor(ih*0.08),scale=33:32:flags=area,showinfo@fingerprint=checksum=0";
+const FILTER: &str = "format=gray,crop=iw-2*floor(iw*0.08):ih-2*floor(ih*0.08),scale=33:32:flags=fast_bilinear,showinfo@fingerprint=checksum=0";
 const SHOWINFO: &str = "[showinfo@fingerprint @ ";
 
 /// The exact FFmpeg presentation timestamp expressed as `ticks * num / den` seconds.
@@ -120,22 +120,45 @@ impl FingerprintExtractor {
     pub(crate) async fn extract_features<T>(
         &self,
         source: &Path,
-        measure: impl FnMut(usize, &[u8; FRAME_BYTES]) -> T,
+        mut measure: impl FnMut(usize, &[u8; FRAME_BYTES]) -> T,
     ) -> Result<Vec<(PresentationTimestamp, T)>, FingerprintError> {
         let source = std::path::absolute(source)?;
-        let mut child = Command::new(&self.ffmpeg)
-            .args([
-                "-hide_banner",
-                "-nostats",
-                "-loglevel",
-                "info",
-                "-nostdin",
-                "-xerror",
-                "-copyts",
-                "-protocol_whitelist",
-                "file",
-                "-i",
-            ])
+        if cfg!(windows) {
+            match self.run_extract(&source, true, &mut measure).await {
+                Ok(frames) => return Ok(frames),
+                Err(_) => {
+                    // Fallback transparently to multi-threaded CPU decode if D3D11VA declines the codec.
+                }
+            }
+        }
+        self.run_extract(&source, false, &mut measure).await
+    }
+
+    async fn run_extract<T>(
+        &self,
+        source: &Path,
+        hwaccel_d3d11va: bool,
+        measure: &mut impl FnMut(usize, &[u8; FRAME_BYTES]) -> T,
+    ) -> Result<Vec<(PresentationTimestamp, T)>, FingerprintError> {
+        let mut command = Command::new(&self.ffmpeg);
+        #[cfg(windows)]
+        command.creation_flags(0x0800_0000);
+        command.args([
+            "-hide_banner",
+            "-nostats",
+            "-loglevel",
+            "info",
+            "-nostdin",
+            "-xerror",
+            "-copyts",
+            "-protocol_whitelist",
+            "file",
+        ]);
+        if hwaccel_d3d11va {
+            command.args(["-hwaccel", "d3d11va"]);
+        }
+        let mut child = command
+            .arg("-i")
             .arg(source)
             .args([
                 "-map",
@@ -148,8 +171,6 @@ impl FingerprintExtractor {
                 "filter",
                 "-c:v",
                 "rawvideo",
-                "-threads:v",
-                "1",
                 "-pix_fmt",
                 "gray",
                 "-f",

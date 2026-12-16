@@ -101,8 +101,9 @@ impl Queue {
                 SqliteConnectOptions::new()
                     .filename(database)
                     .foreign_keys(true)
-                    .synchronous(SqliteSynchronous::Full)
-                    .busy_timeout(Duration::from_secs(5)),
+                    .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+                    .synchronous(SqliteSynchronous::Normal)
+                    .busy_timeout(Duration::from_secs(10)),
             )
             .await?;
         sqlx::raw_sql(include_str!("queue.sql"))
@@ -200,6 +201,160 @@ impl Queue {
         }
         tx.commit().await?;
         Ok((Batch { batch_id, job_ids }, jobs))
+    }
+
+    pub async fn prepare_local_batch(
+        &self,
+        specs: &[super::pairing::LocalBatchPairSpec],
+        root: &Path,
+        reverify_approved: bool,
+    ) -> Result<(super::pairing::PreparedBatchArc, Vec<QueuedJob>), PipelineError> {
+        if specs.is_empty() {
+            return Err(PipelineError::EmptyBatch);
+        }
+        let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
+        let batch_id = Uuid::new_v4().to_string();
+        let mut job_ids = Vec::with_capacity(specs.len());
+        let mut created_or_resumed = Vec::new();
+        let mut reused_approved = Vec::new();
+        let mut queued_jobs = Vec::new();
+
+        for spec in specs {
+            let studio = spec.studio.trim();
+            if studio.is_empty() {
+                return Err(PipelineError::EmptyBatch);
+            }
+            let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM episodes WHERE id=?)")
+                .bind(&spec.episode_id)
+                .fetch_one(&mut *tx)
+                .await?;
+            if !exists {
+                return Err(PipelineError::UnknownEpisode(spec.episode_id.clone()));
+            }
+
+            let existing_id: Option<String> = sqlx::query_scalar(
+                "SELECT j.id FROM jobs j
+                 JOIN pipeline_queue q ON q.job_id = j.id
+                 WHERE j.episode_id = ? AND lower(q.studio) = lower(?)
+                 ORDER BY
+                   CASE j.status
+                     WHEN 'AutoApprove' THEN 3
+                     WHEN 'NeedsReview' THEN 2
+                     WHEN 'Running' THEN 2
+                     WHEN 'Pending' THEN 2
+                     ELSE 1
+                   END DESC,
+                   j.rowid DESC
+                 LIMIT 1",
+            )
+            .bind(&spec.episode_id)
+            .bind(studio)
+            .fetch_optional(&mut *tx)
+            .await?;
+
+            if let Some(id) = existing_id {
+                let row = get(&mut tx, &id).await?;
+                let existing_manifest = PathBuf::from(&row.manifest_path);
+                let existing_dir = existing_manifest
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| root.join(&id));
+                let final_mkv_ready = existing_dir.join("final.mkv").is_file();
+
+                if row.status.0 == JobStatus::AutoApprove && !reverify_approved && final_mkv_ready {
+                    job_ids.push(id.clone());
+                    reused_approved.push(id);
+                    continue;
+                }
+
+                if !row.active {
+                    super::pairing::write_job_sources_file(&existing_dir, spec)?;
+                    let reset_to_start = reverify_approved
+                        || row.status.0 == JobStatus::AutoApprove
+                        || row.status.0 == JobStatus::NeedsReview
+                        || row.state == QueueState::Cancelled;
+                    if reset_to_start {
+                        sqlx::query("DELETE FROM pipeline_recovery WHERE job_id=?")
+                            .bind(&id)
+                            .execute(&mut *tx)
+                            .await?;
+                        sqlx::query(
+                            "UPDATE pipeline_queue SET state='Queued', stage=0 WHERE job_id=?",
+                        )
+                        .bind(&id)
+                        .execute(&mut *tx)
+                        .await?;
+                        sqlx::query(
+                            "UPDATE jobs SET batch_id=?, stage=?, status=json_extract(?,'$'), progress_pct=0.0, error=NULL, revision=revision+1, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?",
+                        )
+                        .bind(&batch_id)
+                        .bind(Stage::Download.name())
+                        .bind(Json(JobStatus::Pending))
+                        .bind(&id)
+                        .execute(&mut *tx)
+                        .await?;
+                    } else {
+                        // Resume paused or failed stage checkpoint with updated local sources.
+                        sqlx::query("UPDATE pipeline_queue SET state='Queued' WHERE job_id=?")
+                            .bind(&id)
+                            .execute(&mut *tx)
+                            .await?;
+                        sqlx::query(
+                            "UPDATE jobs SET batch_id=?, status=json_extract(?,'$'), error=NULL, revision=revision+1, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?",
+                        )
+                        .bind(&batch_id)
+                        .bind(Json(JobStatus::Pending))
+                        .bind(&id)
+                        .execute(&mut *tx)
+                        .await?;
+                    }
+                    let job = save_manifest_snapshot(&mut tx, &id).await?;
+                    queued_jobs.push(job);
+                    created_or_resumed.push(id.clone());
+                    job_ids.push(id);
+                    continue;
+                }
+            }
+
+            let id = Uuid::new_v4().to_string();
+            let job_dir = root.join(&id);
+            super::pairing::write_job_sources_file(&job_dir, spec)?;
+            let manifest = job_dir.join("manifest.json");
+            let manifest = manifest.to_str().ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "job root must be UTF-8")
+            })?;
+            sqlx::query(
+                "INSERT INTO jobs(id,batch_id,episode_id,stage,manifest_path) VALUES(?,?,?,?,?)",
+            )
+            .bind(&id)
+            .bind(&batch_id)
+            .bind(&spec.episode_id)
+            .bind(Stage::Download.name())
+            .bind(manifest)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "INSERT INTO pipeline_queue(job_id,studio,priority,stage,state) VALUES(?,?,0,0,'Queued')",
+            )
+            .bind(&id)
+            .bind(studio)
+            .execute(&mut *tx)
+            .await?;
+            queued_jobs.push(get(&mut tx, &id).await?.into());
+            created_or_resumed.push(id.clone());
+            job_ids.push(id);
+        }
+
+        tx.commit().await?;
+        Ok((
+            super::pairing::PreparedBatchArc {
+                batch_id,
+                job_ids,
+                created_or_resumed,
+                reused_approved,
+            },
+            queued_jobs,
+        ))
     }
 
     pub async fn recover(&self) -> Result<(), PipelineError> {
@@ -374,6 +529,19 @@ impl Queue {
         let updated = get(&mut tx, id).await?.into();
         tx.commit().await?;
         Ok(updated)
+    }
+
+    pub async fn delete_job(&self, id: &str) -> Result<(), PipelineError> {
+        let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
+        if get(&mut tx, id).await?.active {
+            return Err(PipelineError::DeleteActiveJob);
+        }
+        sqlx::query("DELETE FROM jobs WHERE id=?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     pub async fn claim(&self, job: &QueuedJob) -> Result<Option<QueuedJob>, PipelineError> {

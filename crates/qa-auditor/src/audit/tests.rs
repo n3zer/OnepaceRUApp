@@ -5,10 +5,10 @@ use tokio::process::Command;
 use super::*;
 
 fn matched(start: u64, end: u64) -> EdlSegment {
-    EdlSegment {
-        dst_start_ms: start,
-        dst_end_ms: end,
-        kind: EdlSegmentKind::Match {
+    EdlSegment::new(
+        start,
+        end,
+        EdlSegmentKind::Match {
             donor_file: "donor.mkv".into(),
             src_start_ms: start,
             src_end_ms: end,
@@ -16,7 +16,7 @@ fn matched(start: u64, end: u64) -> EdlSegment {
             avg_hamming: 1.0,
             manual_offset_ms: None,
         },
-    }
+    )
 }
 
 #[test]
@@ -32,11 +32,7 @@ fn applies_score_and_risky_cut_boundaries() {
 
 #[test]
 fn merges_adjacent_gap_events_and_counts_uncovered_edl_time() {
-    let gap = |start, end| EdlSegment {
-        dst_start_ms: start,
-        dst_end_ms: end,
-        kind: EdlSegmentKind::Gap,
-    };
+    let gap = |start, end| EdlSegment::new(start, end, EdlSegmentKind::Gap);
     let edl = Edl {
         segments: vec![
             gap(0, 1_000),
@@ -57,6 +53,26 @@ fn merges_adjacent_gap_events_and_counts_uncovered_edl_time() {
     assert_eq!(
         timeline.gap_transitions.into_iter().collect::<Vec<_>>(),
         [1_000, 3_000, 5_000, 9_000]
+    );
+}
+
+#[test]
+fn overlapping_multitrack_matches_count_full_coverage_without_false_gaps() {
+    let mut seg0 = matched(0, 10_350);
+    seg0.track = 0;
+    let mut seg1 = matched(10_000, 15_250);
+    seg1.track = 1;
+    let mut seg2 = matched(15_000, 20_000);
+    seg2.track = 0;
+    let edl = Edl {
+        segments: vec![seg0, seg1, seg2],
+    };
+    let timeline = Timeline::from_edl(&edl);
+    assert_eq!(timeline.coverage_pct, 100.0);
+    assert!(timeline.gap_transitions.is_empty());
+    assert_eq!(
+        timeline.cuts.into_iter().collect::<Vec<_>>(),
+        [10_000, 10_350, 15_000, 15_250]
     );
 }
 
@@ -110,11 +126,7 @@ async fn audits_real_mkv_builds_reel_and_replaces_sqlite_findings_on_retry() {
         segments: vec![
             matched(0, 2_000),
             matched(2_000, 3_000),
-            EdlSegment {
-                dst_start_ms: 3_000,
-                dst_end_ms: 5_000,
-                kind: EdlSegmentKind::Gap,
-            },
+            EdlSegment::new(3_000, 5_000, EdlSegmentKind::Gap),
             matched(5_000, 8_000),
         ],
     };
@@ -213,4 +225,106 @@ async fn audits_real_mkv_builds_reel_and_replaces_sqlite_findings_on_retry() {
     let rows = repo.qa_issues("job").await.unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].code, "BROKEN_CONTAINER");
+}
+
+#[tokio::test]
+async fn separates_minor_subtitle_overlaps_and_tolerates_voiceover_jumps() {
+    let dir = tempfile::tempdir().unwrap();
+    let movie = dir.path().join("final.mkv");
+    // Step from -25 dB (approx -28 LUFS) to -16 dB (approx -19 LUFS): ~9 LU jump,
+    // which fails the strict 4 LU check unless single-track voice-over is detected.
+    let signal = "if(lt(t,3),0.056,0.158)*sin(2*PI*440*t)";
+    let status = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-nostdin",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=s=32x32:r=25:d=8",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=220:duration=8",
+            "-f",
+            "lavfi",
+            "-i",
+        ])
+        .arg(format!("aevalsrc='{signal}|{signal}':s=48000:d=8.0"))
+        .args([
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-map",
+            "2:a",
+            "-c:v",
+            "ffv1",
+            "-c:a",
+            "pcm_s16le",
+            "-metadata:s:a:0",
+            "language=jpn",
+            "-metadata:s:a:1",
+            "language=rus",
+            "-disposition:a:1",
+            "default",
+        ])
+        .arg(&movie)
+        .status()
+        .await
+        .unwrap();
+    assert!(status.success());
+
+    fs::write(
+        dir.path().join("ingest_qa.json"),
+        serde_json::json!({
+            "audio": {
+                "donor_japanese_stream": null,
+                "donor_russian_stream": 1
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let edl = Edl {
+        segments: vec![matched(0, 3_000), matched(3_000, 8_000)],
+    };
+    let safe_cut = SafeCutReport {
+        risky_cuts: 7,
+        cuts: (0..7)
+            .map(|i| CutAssessment {
+                original_ms: 1_000 + i * 500,
+                refined_ms: 1_000 + i * 500,
+                pre_rms_50ms: Some(0.01),
+                post_rms_50ms: Some(0.02),
+                issue: Some(CutIssue {
+                    code: CutIssueCode::RiskyCut,
+                    reason: RiskReason::SubtitleCollision,
+                }),
+            })
+            .collect(),
+    };
+    let report = audit(
+        &movie,
+        &edl,
+        Some(&safe_cut),
+        dir.path(),
+        &AuditOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.critical_risky_cuts, 0);
+    assert_eq!(report.verdict, JobStatus::AutoApprove);
+    assert_eq!(report.qa.stage_reports[0].metrics["loudness_jumps"], 0.0);
+    assert_eq!(
+        report.qa.stage_reports[0].metrics["subtitle_collision_warnings"],
+        7.0
+    );
+    assert!(
+        report
+            .issues()
+            .all(|issue| issue.code == "SUBTITLE_COLLISION")
+    );
 }

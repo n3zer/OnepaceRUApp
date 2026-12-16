@@ -59,6 +59,82 @@ fn edl_round_trips_a_match_and_a_gap() {
 }
 
 #[test]
+fn edl_segment_defaults_clamps_tempo_and_preserves_overrides() {
+    let legacy: EdlSegment = serde_json::from_value(json!({
+        "kind": "Gap",
+        "dst_start_ms": 0,
+        "dst_end_ms": 1500,
+    }))
+    .unwrap();
+    assert_eq!(legacy.tempo_factor, 1.0);
+    assert_eq!(legacy.text, None);
+    assert!(!legacy.isolate_vocals);
+    assert_eq!(legacy.ducking_db, DEFAULT_DUCKING_DB);
+    assert_eq!(
+        (
+            legacy.track,
+            legacy.fade_in_ms,
+            legacy.fade_out_ms,
+            legacy.l_cut_tail_ms
+        ),
+        (0, 0, 0, 0)
+    );
+
+    let clamped: EdlSegment = serde_json::from_value(json!({
+        "kind": "Match",
+        "donor_file": "donor.mkv",
+        "src_start_ms": 0,
+        "src_end_ms": 1000,
+        "dst_start_ms": 0,
+        "dst_end_ms": 1000,
+        "confidence": 0.9,
+        "avg_hamming": 1.0,
+        "manual_offset_ms": null,
+        "tempo_factor": 2.5,
+        "text": "Arlong Park!",
+        "isolate_vocals": true,
+        "ducking_db": -16.5,
+        "track": 1,
+        "fade_in_ms": 180,
+        "fade_out_ms": 200,
+        "l_cut_tail_ms": 320,
+    }))
+    .unwrap();
+    assert_eq!(clamped.tempo_factor, MAX_SEGMENT_TEMPO);
+    assert_eq!(clamped.text.as_deref(), Some("Arlong Park!"));
+    assert!(clamped.isolate_vocals);
+    assert_eq!(clamped.ducking_db, -16.5);
+    assert_eq!(
+        (
+            clamped.track,
+            clamped.fade_in_ms,
+            clamped.fade_out_ms,
+            clamped.l_cut_tail_ms
+        ),
+        (1, 180, 200, 320)
+    );
+    let mut main = clamped.clone();
+    main.track = 0;
+    main.dst_end_ms = 1500;
+    let mut edl = Edl {
+        segments: vec![main, clamped],
+    };
+    assert_eq!(edl.duration_ms(), 1500);
+    assert!(edl.first_invalid_segment().is_none());
+    edl.segments[1].track = 0;
+    assert_eq!(edl.first_invalid_segment(), Some(1));
+
+    let low: EdlSegment = serde_json::from_value(json!({
+        "kind": "Gap",
+        "dst_start_ms": 0,
+        "dst_end_ms": 500,
+        "tempo_factor": 0.4,
+    }))
+    .unwrap();
+    assert_eq!(low.tempo_factor, MIN_SEGMENT_TEMPO);
+}
+
+#[test]
 fn audio_offset_report_round_trips() {
     assert_round_trip::<AudioOffsetReport>(json!({
         "global_offset_ms": -24.5,
@@ -106,4 +182,33 @@ fn qa_score_enforces_inclusive_bounds() {
         QaScore::try_from(101),
         Err(PipelineError::InvalidQaScore(101))
     ));
+}
+
+#[test]
+fn app_settings_defaults_and_normalizes_legacy_json() {
+    let legacy = serde_json::from_value::<AppSettings>(json!({
+        "libmpv_path": "  C:\\tools\\libmpv-2.dll  ",
+        "inference_device": "GPU",
+        "max_auto_stretch": 1.8,
+        "auto_approve_min_score": 120.0,
+        "preferred_studios": ["", " AniMedia "]
+    }))
+    .unwrap()
+    .normalized();
+    assert_eq!(legacy.jobs_dir, "jobs");
+    assert_eq!(legacy.cache_dir, "cache");
+    assert_eq!(legacy.models_dir, "models");
+    assert!(legacy.auto_clean_cache_on_approve);
+    assert_eq!(legacy.libmpv_path.as_deref(), Some("C:\\tools\\libmpv-2.dll"));
+    assert_eq!(legacy.inference_device, "auto");
+    assert_eq!(legacy.pcm_cache_max_mb, 4096);
+    assert_eq!(legacy.default_ducking_db, DEFAULT_DUCKING_DB);
+    assert_eq!(legacy.max_auto_stretch, MAX_SEGMENT_TEMPO as f32);
+    assert_eq!(legacy.max_l_cut_ms, 450);
+    assert_eq!(legacy.auto_approve_min_score, 100.0);
+    assert_eq!(legacy.preferred_studios, vec!["AniMedia"]);
+
+    let json = serde_json::to_value(AppSettings::default()).unwrap();
+    let round_trip: AppSettings = serde_json::from_value(json).unwrap();
+    assert_eq!(round_trip, AppSettings::default());
 }

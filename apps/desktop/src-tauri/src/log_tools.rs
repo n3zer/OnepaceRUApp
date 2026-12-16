@@ -109,7 +109,17 @@ pub(super) fn run_if_proxy() -> Option<i32> {
         };
         let args: Vec<_> = args.collect();
         let inject = tool == "ffmpeg" && !args.iter().any(|arg| arg == "-progress");
-        let mut command = Command::new(tool);
+        let binary = std::env::var_os(match tool {
+            "ffmpeg" => "ONEPACE_FFMPEG_PATH",
+            "ffprobe" => "ONEPACE_FFPROBE_PATH",
+            _ => "",
+        })
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| crate::settings::resolve_tool_executable(tool));
+        let mut command = Command::new(binary);
+        #[cfg(windows)]
+        command.creation_flags(0x0800_0000);
         command.stdin(Stdio::inherit()).stdout(Stdio::inherit());
         if inject {
             command.args(["-nostats", "-stats_period", "1", "-progress", "pipe:2"]);

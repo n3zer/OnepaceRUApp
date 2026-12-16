@@ -32,3 +32,8 @@ rayon = "1"
 clap = { version = "4", features = ["derive"] }
 chrono = "0.4"
 uuid = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

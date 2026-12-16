@@ -57,7 +57,7 @@ pub trait DonorProvider: Send + Sync {
 }
 
 /// Reads an operator-configured HTTP(S) JSON catalog containing an array of donor releases.
-/// Studio names are compared case-insensitively and can include any studio.
+/// Studio filters accept supported release tags and case-insensitive custom studio names.
 ///
 /// A catalog entry needs an episode number, studio, quality, and at least one source.
 /// # Example entry
@@ -111,12 +111,9 @@ fn rank_releases(
     episode_number: u32,
     studio: Option<&str>,
 ) -> Vec<DonorRelease> {
-    let studio = studio.map(|name| name.trim().to_lowercase());
     releases.retain(|release| {
         release.episode_number == episode_number
-            && studio
-                .as_ref()
-                .is_none_or(|name| release.studio.trim().to_lowercase() == *name)
+            && studio.is_none_or(|name| crate::studio::studio_matches(&release.studio, name))
             && (release.torrent_url.is_some()
                 || release.http_url.is_some()
                 || release.hls_url.is_some())
@@ -281,7 +278,10 @@ impl DonorDownloader {
             .as_micros()
             .min(i64::MAX as u128)
             .to_string();
-        let mut child = Command::new(&self.options.ffmpeg)
+        let mut cmd = Command::new(&self.options.ffmpeg);
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000);
+        let mut child = cmd
             .args([
                 "-hide_banner",
                 "-nostdin",

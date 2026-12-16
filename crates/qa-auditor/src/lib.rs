@@ -51,35 +51,44 @@ pub enum VisualDebugError {
 }
 
 fn validate(edl: &Edl) -> Result<(), VisualDebugError> {
-    let mut end = 0;
+    let mut ends = [0_u64; 2];
     for (index, segment) in edl.segments.iter().enumerate() {
         let invalid = |reason| VisualDebugError::InvalidEdl {
             segment: index + 1,
             reason,
         };
-        if segment.dst_start_ms < end || segment.dst_start_ms >= segment.dst_end_ms {
+        let Some(end) = ends.get_mut(usize::from(segment.track)) else {
+            return Err(invalid("track must be 0 (main) or 1 (overlap)"));
+        };
+        if segment.dst_start_ms < *end || segment.dst_start_ms >= segment.dst_end_ms {
             return Err(invalid(
                 "destination ranges must be ordered, nonempty and nonoverlapping",
             ));
         }
-        if let EdlSegmentKind::Match {
-            src_start_ms,
-            src_end_ms,
-            confidence,
-            avg_hamming,
-            ..
-        } = &segment.kind
-        {
-            if src_start_ms >= src_end_ms {
-                return Err(invalid("donor ranges must be nonempty"));
+        match &segment.kind {
+            EdlSegmentKind::Gap => {
+                if segment.track != 0 {
+                    return Err(invalid("gap segments are only allowed on main track 0"));
+                }
             }
-            if !(0.0..=1.0).contains(confidence) || !(0.0..=64.0).contains(avg_hamming) {
-                return Err(invalid(
-                    "confidence must be in 0–1 and average Hamming distance in 0–64",
-                ));
+            EdlSegmentKind::Match {
+                src_start_ms,
+                src_end_ms,
+                confidence,
+                avg_hamming,
+                ..
+            } => {
+                if src_start_ms >= src_end_ms {
+                    return Err(invalid("donor ranges must be nonempty"));
+                }
+                if !(0.0..=1.0).contains(confidence) || !(0.0..=64.0).contains(avg_hamming) {
+                    return Err(invalid(
+                        "confidence must be in 0–1 and average Hamming distance in 0–64",
+                    ));
+                }
             }
         }
-        end = segment.dst_end_ms;
+        *end = segment.dst_end_ms;
     }
     Ok(())
 }

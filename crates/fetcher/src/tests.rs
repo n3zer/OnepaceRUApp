@@ -201,3 +201,82 @@ async fn times_out_and_retries_when_the_upstream_stops_responding() {
         .unwrap();
     assert_eq!(connections.len(), ATTEMPTS as usize);
 }
+
+#[tokio::test]
+async fn sync_catalog_populates_all_arcs_and_falls_back_to_overrides_when_offline() {
+    let directory = tempdir().unwrap();
+    let override_path = directory.path().join("episodes_override.json");
+    let repository = Repository::in_memory().await.unwrap();
+    let body = json!([
+        {
+            "arc": 2,
+            "title": "Orange Town",
+            "episodes": [
+                { "id": "ot-00", "episode": 0, "title": "Orange Town Prologue", "episodes": "6" },
+                { "id": "ot-01", "episode": 1, "title": "Orange Town 01", "episodes": "6-8" }
+            ]
+        },
+        {
+            "arc": 1,
+            "title": "Romance Dawn",
+            "episodes": [
+                { "id": "rd-01", "episode": 1, "title": "Romance Dawn 01", "episodes": "1-3" },
+                { "id": "rd-02", "episode": 2, "title": "Romance Dawn 02", "episodes": "4-5" }
+            ]
+        }
+    ])
+    .to_string();
+    let (url, server) = serve(vec![("200 OK", body)]).await;
+    let registry = EpisodeRegistry::with_source(repository.clone(), url, &override_path).unwrap();
+
+    assert_eq!(registry.sync_catalog().await.unwrap(), 3);
+    let episodes = repository.list_episodes_with_progress().await.unwrap();
+    assert_eq!(
+        episodes
+            .iter()
+            .map(|episode| (episode.id.as_str(), episode.arc_order))
+            .collect::<Vec<_>>(),
+        [("rd-01", 1), ("rd-02", 1), ("ot-01", 2)]
+    );
+    assert!(repository.get_episode("ot-00").await.unwrap().is_none());
+    assert_eq!(
+        repository.get_episode("rd-01").await.unwrap().unwrap().arc,
+        "Romance Dawn"
+    );
+    assert_eq!(
+        repository
+            .get_episode("ot-01")
+            .await
+            .unwrap()
+            .unwrap()
+            .original_episode_numbers,
+        vec![6, 7, 8]
+    );
+    server.await.unwrap();
+
+    // Offline fallback using episodes_override.json into a fresh database.
+    let offline_repo = Repository::in_memory().await.unwrap();
+    tokio::fs::write(
+        &override_path,
+        r#"{"offline-03": "10-12", "other-03": "20"}"#,
+    )
+    .await
+    .unwrap();
+    let offline_registry = EpisodeRegistry::with_source(
+        offline_repo.clone(),
+        "http://127.0.0.1:1/arcs.json",
+        &override_path,
+    )
+    .unwrap();
+    assert_eq!(offline_registry.sync_catalog().await.unwrap(), 2);
+    let synced = offline_repo
+        .get_episode("offline-03")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(synced.episode_number, 3);
+    assert_eq!(synced.original_episode_numbers, vec![10, 11, 12]);
+    let other = offline_repo.get_episode("other-03").await.unwrap().unwrap();
+    assert_eq!(other.episode_number, 4);
+    assert_eq!(other.original_episode_numbers, vec![20]);
+}

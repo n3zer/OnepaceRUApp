@@ -1,6 +1,6 @@
-use std::{io, path::Path};
+use std::path::Path;
 
-use tokio::{fs, process::Command};
+use tokio::process::Command;
 
 use super::{AssemblyOptions, ffmpeg};
 use crate::{CalibrationError, CalibrationOptions, media};
@@ -12,6 +12,20 @@ pub(super) async fn archival(
     output: &Path,
     options: &CalibrationOptions,
 ) -> Result<(), CalibrationError> {
+    let attachment_dir = (!source.attachments.is_empty())
+        .then(|| {
+            output
+                .parent()
+                .map_or_else(tempfile::tempdir, tempfile::tempdir_in)
+        })
+        .transpose()?;
+    let dumped_attachments = match &attachment_dir {
+        Some(dir) => dump_attachments(reference, &source.attachments, dir.path(), options).await?,
+        None => Vec::new(),
+    };
+
+    let repair_video = video_needs_timestamp_repair(reference, options).await;
+
     let mut command = ffmpeg(options);
     command
         .args(["-copyts", "-i"])
@@ -23,6 +37,10 @@ pub(super) async fn archival(
         .args([
             "-map",
             "0",
+            // FFmpeg 9+ fails when copying attachment streams directly into Matroska;
+            // re-attach them via `-attach` instead.
+            "-map",
+            "-0:t",
             "-map",
             "1:a:0",
             "-map_metadata",
@@ -32,6 +50,18 @@ pub(super) async fn archival(
             "-c",
             "copy",
         ]);
+    if repair_video {
+        command.args([
+            "-c:v:0",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "17",
+            "-pix_fmt",
+            "yuv420p",
+        ]);
+    }
     let ru = source.audio_count();
     command
         .arg(format!("-c:a:{ru}"))
@@ -44,90 +74,95 @@ pub(super) async fn archival(
         .arg(format!("-metadata:s:a:{ru}"))
         .arg("language=rus")
         .arg(format!("-metadata:s:a:{ru}"))
-        .arg("title=Russian dub")
-        .args(["-f", "matroska"])
-        .arg(output);
+        .arg("title=Russian dub");
+    for (index, (path, attachment)) in dumped_attachments.iter().enumerate() {
+        command.arg("-attach").arg(path);
+        if let Some(filename) = &attachment.filename {
+            command
+                .arg(format!("-metadata:s:t:{index}"))
+                .arg(format!("filename={filename}"));
+        }
+        if let Some(mimetype) = &attachment.mimetype {
+            command
+                .arg(format!("-metadata:s:t:{index}"))
+                .arg(format!("mimetype={mimetype}"));
+        }
+    }
+    command.args(["-f", "matroska"]).arg(output);
     media::run(command, options).await?;
     Ok(())
+}
+
+/// Probes the opening seconds with strict FFmpeg `-xerror -err_detect explode` decoding
+/// so containers with swapped B/P display-order timestamps (which break `qa-auditor` under `-c copy`)
+/// are normalized to clean monotonic H.264 on demand while clean inputs remain zero-loss stream copies.
+async fn video_needs_timestamp_repair(reference: &Path, options: &CalibrationOptions) -> bool {
+    let mut probe = ffmpeg(options);
+    probe
+        .args([
+            "-v",
+            "error",
+            "-xerror",
+            "-err_detect",
+            "explode",
+            "-t",
+            "5",
+            "-i",
+        ])
+        .arg(reference)
+        .args(["-map", "0:V", "-fps_mode", "passthrough", "-f", "null", "-"]);
+    media::run(probe, options).await.is_err()
+}
+
+async fn dump_attachments<'a>(
+    reference: &Path,
+    attachments: &'a [media::Attachment],
+    dir: &Path,
+    options: &CalibrationOptions,
+) -> Result<Vec<(std::path::PathBuf, &'a media::Attachment)>, CalibrationError> {
+    let mut command = ffmpeg(options);
+    command.arg("-y");
+    let mut paths = Vec::with_capacity(attachments.len());
+    for (index, attachment) in attachments.iter().enumerate() {
+        let path = dir.join(format!("attachment-{index}.bin"));
+        command
+            .arg(format!("-dump_attachment:t:{index}"))
+            .arg(&path);
+        paths.push((path, attachment));
+    }
+    command
+        .arg("-i")
+        .arg(reference)
+        .args(["-t", "0.001", "-c", "copy", "-f", "null", "-"]);
+    media::run(command, options).await?;
+    Ok(paths
+        .into_iter()
+        .filter(|(path, _)| path.is_file())
+        .collect())
 }
 
 pub(super) async fn telegram(
     input: &Path,
     output: &Path,
     source: &media::Media,
-    duration_ms: u64,
+    _duration_ms: u64,
     options: &AssemblyOptions,
 ) -> Result<bool, CalibrationError> {
-    let limit = options.telegram_limit_bytes;
     let ru = source.audio_count();
-    if source.mobile_video {
-        let mut command = mobile_input(input, &options.media);
-        command.args(["-map", &format!("0:a:{ru}"), "-c", "copy"]);
-        mobile_output(&mut command, output);
-        media::run(command, &options.media).await?;
-        if fs::metadata(output).await?.len() <= limit {
-            return Ok(false);
-        }
-    }
-
-    // Leave room for container overhead and AAC bitrate variation. Verify the
-    // actual file size and reduce the video target if the first estimate misses.
-    let available_bps = limit as f64 * 8_000.0 / duration_ms as f64;
-    let audio_bps = if available_bps >= 300_000.0 {
-        96_000
-    } else {
-        48_000
-    };
-    let mut video_bps = (available_bps * 0.94) as u64;
-    video_bps = video_bps.saturating_sub(audio_bps);
-    let passlog = output.with_file_name("telegram-pass");
-    for _ in 0..3 {
-        if video_bps < 32_000 {
-            break;
-        }
-        let (width, height) = if video_bps < 150_000 {
-            (426, 240)
-        } else if video_bps < 450_000 {
-            (854, 480)
-        } else {
-            (1280, 720)
-        };
-        let filter = format!(
-            "scale=w='min({width},iw)':h='min({height},ih)':force_original_aspect_ratio=decrease:force_divisible_by=2"
-        );
-        let encoder = |pass: &str| {
-            let mut command = mobile_input(input, &options.media);
-            command
-                .args([
-                    "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-vf",
-                ])
-                .arg(&filter)
-                .arg("-b:v")
-                .arg(video_bps.to_string())
-                .args(["-pass", pass, "-passlogfile"])
-                .arg(&passlog);
-            command
-        };
-        let mut first = encoder("1");
-        first.args(["-an", "-f", "null", "-"]);
-        media::run(first, &options.media).await?;
-        let mut second = encoder("2");
-        second
-            .args(["-map", &format!("0:a:{ru}"), "-c:a", "aac", "-b:a"])
-            .arg(audio_bps.to_string());
-        mobile_output(&mut second, output);
-        media::run(second, &options.media).await?;
-        let bytes = fs::metadata(output).await?.len();
-        if bytes <= limit {
-            return Ok(true);
-        }
-        video_bps = (video_bps as f64 * (limit as f64 / bytes as f64).min(0.85) * 0.9) as u64;
-    }
-    Err(io::Error::new(
-        io::ErrorKind::InvalidData,
-        format!("could not fit Telegram MP4 within {limit} bytes"),
-    )
-    .into())
+    let mut command = mobile_input(input, &options.media);
+    command.args([
+        "-map",
+        &format!("0:a:{ru}"),
+        "-c:v",
+        "copy",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "192k",
+    ]);
+    mobile_output(&mut command, output);
+    media::run(command, &options.media).await?;
+    Ok(false)
 }
 
 fn mobile_input(input: &Path, options: &CalibrationOptions) -> Command {

@@ -4,11 +4,26 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+anyhow.workspace = true
 core-types = { path = "../core-types" }
+hound = "3.5"
+half = "2"
+rayon.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 rustfft = "6.4"
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.10"
 tempfile = "3"
 thiserror.workspace = true
-tokio = { workspace = true, features = ["fs", "process", "time"] }
+tokio = { workspace = true, features = ["fs", "io-util", "process", "sync", "time"] }
 tracing.workspace = true
+whisper-rs = "0.16"
+
+[target.'cfg(windows)'.dependencies]
+libloading = "0.8"
+ort = { version = "=2.0.0-rc.12", default-features = false, features = ["load-dynamic", "api-24"] }
+zip = { version = "4.6", default-features = false, features = ["deflate"] }
+
+[target.'cfg(not(windows))'.dependencies]
+ort = { version = "=2.0.0-rc.12", default-features = false, features = ["std", "download-binaries", "tls-rustls", "copy-dylibs", "api-24"] }

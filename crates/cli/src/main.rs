@@ -13,6 +13,7 @@ use core_types::{Edl, EdlSegmentKind, JobStatus, Manifest};
 use tracing::Instrument;
 use tracing_subscriber::{Layer, filter::LevelFilter, fmt, prelude::*};
 
+mod batch_arc;
 mod run_job;
 
 #[derive(Parser)]
@@ -36,9 +37,13 @@ enum Command {
     Audit(AuditArgs),
     /// Enqueue, process, and control pipeline jobs.
     RunJob(run_job::RunJobArgs),
+    /// Pair and process an entire local arc sequentially from One Pace and donor folders.
+    BatchArc(batch_arc::BatchArcArgs),
+    /// Download One Pace releases for an arc range into a local folder via the built-in fetcher.
+    FetchOnepace(batch_arc::FetchOnepaceArgs),
 }
 
-#[derive(Args)]
+#[derive(Args, Clone)]
 struct JobArgs {
     /// Job identifier used for the per-job log directory.
     #[arg(long, value_parser = parse_job_id)]
@@ -58,6 +63,9 @@ struct IngestArgs {
     /// Override the One Pace Japanese audio stream using its ffprobe stream index.
     #[arg(long)]
     reference_audio_stream: Option<u32>,
+    /// Override the Russian donor audio stream using its ffprobe stream index.
+    #[arg(long)]
+    donor_ru_stream: Option<u32>,
     /// Maximum duration of each FFmpeg or ffprobe invocation.
     #[arg(long, default_value_t = 180, value_parser = clap::value_parser!(u64).range(1..))]
     watchdog_secs: u64,
@@ -121,9 +129,6 @@ struct BuildAudioArgs {
     /// Russian stream index to use in each donor.
     #[arg(long)]
     donor_ru_stream: Option<u32>,
-    /// Maximum size of telegram.mp4 in bytes. Defaults to the hosted Bot API limit.
-    #[arg(long, default_value_t = audio_engine::assembly::TELEGRAM_BOT_LIMIT_BYTES, value_parser = clap::value_parser!(u64).range(1..))]
-    telegram_limit_bytes: u64,
     /// Maximum duration of each FFmpeg or ffprobe invocation.
     #[arg(long, default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..))]
     watchdog_secs: u64,
@@ -162,6 +167,8 @@ impl Command {
     async fn run(self) -> Result<()> {
         let command = match self {
             Self::RunJob(args) => return run_job::run(args).await,
+            Self::BatchArc(args) => return batch_arc::run(args).await,
+            Self::FetchOnepace(args) => return batch_arc::fetch_onepace(args).await,
             command => command,
         };
         let (args, stage) = match &command {
@@ -170,18 +177,22 @@ impl Command {
             Self::Calibrate(args) => (&args.job, "calibrate"),
             Self::BuildAudio(args) => (&args.job, "build-audio"),
             Self::Audit(args) => (&args.job, "audit"),
-            Self::RunJob(_) => unreachable!("run-job initializes its own logging"),
+            Self::RunJob(_) | Self::BatchArc(_) | Self::FetchOnepace(_) => {
+                unreachable!("handled above")
+            }
         };
         init_logging(&args.job_id)?;
         let span = tracing::info_span!("job", job_id = %args.job_id, stage);
         async move {
             match command {
-                Self::Ingest(args) => ingest(args).await?,
-                Self::Match(args) => match_episode(args).await?,
-                Self::Calibrate(args) => calibrate(args).await?,
-                Self::BuildAudio(args) => build_audio(args).await?,
-                Self::Audit(args) => audit(args).await?,
-                Self::RunJob(_) => unreachable!("run-job initializes its own logging"),
+                Self::Ingest(args) => Box::pin(ingest(args)).await?,
+                Self::Match(args) => Box::pin(match_episode(args)).await?,
+                Self::Calibrate(args) => Box::pin(calibrate(args)).await?,
+                Self::BuildAudio(args) => Box::pin(build_audio(args)).await?,
+                Self::Audit(args) => Box::pin(audit(args)).await?,
+                Self::RunJob(_) | Self::BatchArc(_) | Self::FetchOnepace(_) => {
+                    unreachable!("handled above")
+                }
             }
             Ok(())
         }
@@ -283,12 +294,16 @@ async fn ingest_report(args: IngestArgs) -> Result<matcher::IngestReport> {
     }
     let mut options = matcher::IngestOptions::new(args.one_pace, args.donor, directory.clone());
     options.reference_audio_stream = args.reference_audio_stream;
+    options.donor_ru_stream = args.donor_ru_stream;
     options.watchdog = Duration::from_secs(args.watchdog_secs);
     let report = matcher::ingest(&options).await?;
     let qa_path = directory.join(matcher::INGEST_QA_FILE);
     manifest.stage = "ingest".into();
     manifest.status = report.status;
     manifest.updated_at = chrono::Utc::now();
+    if let Some(index) = args.donor_ru_stream {
+        manifest.metadata.insert("donor_ru_stream".into(), index.into());
+    }
     manifest
         .source_paths
         .insert("one_pace".into(), report.one_pace.path.clone());
@@ -388,12 +403,13 @@ fn lock_manifest(directory: &Path) -> Result<fs::File> {
     Ok(lock)
 }
 
-fn write_manifest(path: &Path, manifest: &Manifest) -> Result<()> {
+fn write_manifest<T: serde::Serialize + ?Sized>(path: &Path, manifest: &T) -> Result<()> {
     let mut temp =
         tempfile::NamedTempFile::new_in(path.parent().unwrap_or_else(|| Path::new(".")))?;
     temp.write_all(&serde_json::to_vec_pretty(manifest)?)?;
     temp.as_file().sync_all()?;
-    temp.persist(path).map_err(|error| error.error)?;
+    let temp_path = temp.into_temp_path();
+    temp_path.persist(path).map_err(|error| error.error)?;
     Ok(())
 }
 
@@ -578,7 +594,7 @@ async fn build_audio(args: BuildAudioArgs) -> Result<()> {
             },
             args.watchdog_secs,
         ),
-        telegram_limit_bytes: args.telegram_limit_bytes,
+        ..Default::default()
     };
     let output = assemble(&edl, &reference, offset.as_ref(), &directory, &options).await?;
     if let Some(manifest) = &mut manifest {
@@ -590,13 +606,19 @@ async fn build_audio(args: BuildAudioArgs) -> Result<()> {
         manifest
             .artifacts
             .insert("final_mkv".into(), output.final_mkv.clone());
-        manifest
-            .artifacts
-            .insert("telegram_mp4".into(), output.telegram_mp4.clone());
+        if let Some(tg) = &output.telegram_mp4 {
+            manifest.artifacts.insert("telegram_mp4".into(), tg.clone());
+        } else {
+            manifest.artifacts.remove("telegram_mp4");
+        }
         write_manifest(&manifest_path, manifest)?;
     }
-    tracing::info!(final_mkv = %output.final_mkv.display(), telegram_mp4 = %output.telegram_mp4.display(),
-        telegram_transcoded = output.telegram_transcoded, "Wrote assembled media");
+    tracing::info!(
+        final_mkv = %output.final_mkv.display(),
+        telegram_mp4 = ?output.telegram_mp4,
+        telegram_transcoded = output.telegram_transcoded,
+        "Wrote assembled media"
+    );
     Ok(())
 }
 
@@ -680,10 +702,19 @@ async fn audit(args: AuditArgs) -> Result<()> {
         watchdog: Duration::from_secs(args.watchdog_secs),
         ..Default::default()
     };
-    let report =
-        qa_auditor::audit::audit(&final_mkv, &edl, safe_cuts.as_ref(), &directory, &options)
-            .await?;
+    let (edl, report) = run_audit_with_self_healing(
+        &directory,
+        &final_mkv,
+        edl,
+        &edl_path,
+        safe_cuts.as_ref(),
+        manifest.as_mut(),
+        args.watchdog_secs,
+        &options,
+    )
+    .await?;
     report.save_checkpoint(&repository, &job).await?;
+    let _ = edl;
     if let Some(manifest) = &mut manifest {
         manifest.stage = STAGE.into();
         manifest.status = report.verdict;
@@ -709,4 +740,167 @@ async fn audit(args: AuditArgs) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_audit_with_self_healing(
+    directory: &Path,
+    final_mkv: &Path,
+    edl: Edl,
+    edl_path: &Path,
+    safe_cuts: Option<&audio_engine::safe_cut::SafeCutReport>,
+    manifest: Option<&mut Manifest>,
+    watchdog_secs: u64,
+    options: &qa_auditor::audit::AuditOptions,
+) -> Result<(Edl, qa_auditor::audit::AuditReport)> {
+    run_audit_with_settings(
+        directory,
+        final_mkv,
+        edl,
+        edl_path,
+        safe_cuts,
+        manifest,
+        watchdog_secs,
+        options,
+        &core_types::AppSettings::default(),
+        Path::new("models"),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_audit_with_settings(
+    directory: &Path,
+    final_mkv: &Path,
+    edl: Edl,
+    edl_path: &Path,
+    safe_cuts: Option<&audio_engine::safe_cut::SafeCutReport>,
+    mut manifest: Option<&mut Manifest>,
+    watchdog_secs: u64,
+    options: &qa_auditor::audit::AuditOptions,
+    settings: &core_types::AppSettings,
+    model_dir: &Path,
+) -> Result<(Edl, qa_auditor::audit::AuditReport)> {
+    use audio_engine::{
+        DonorStreams, OFFSET_QA_FILE,
+        assembly::{AssemblyOptions, assemble},
+        healing::{HealingOptions, heal_risky_cuts_with_options},
+        safe_cut::{SAFE_CUT_EDL_FILE, SAFE_CUT_QA_FILE, refine_cuts_with_fixed_boundaries},
+    };
+    use pipeline::{FinalVerdict, SELF_HEAL_METADATA_KEY, verdict_from_audit_with_min_score};
+
+    let mut current_edl = edl;
+    let mut report =
+        Box::pin(qa_auditor::audit::audit(final_mkv, &current_edl, safe_cuts, directory, options))
+            .await?;
+    let already_healed = manifest
+        .as_deref()
+        .and_then(|item| item.metadata.get(SELF_HEAL_METADATA_KEY))
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false);
+
+    if settings.enable_self_healing && !already_healed && report.critical_risky_cuts > 0 {
+        let targets = report.critical_cut_timestamps();
+        let one_pace = manifest
+            .as_deref()
+            .and_then(|item| item.source_paths.get("one_pace"))
+            .cloned()
+            .filter(|path| path.is_file());
+        if !targets.is_empty()
+            && let Some(one_pace) = one_pace
+        {
+            if let Some(ref mut item) = manifest {
+                item.metadata
+                    .insert(SELF_HEAL_METADATA_KEY.into(), serde_json::Value::Bool(true));
+            }
+            let ingest: Option<matcher::IngestReport> =
+                read_optional_json(&directory.join(matcher::INGEST_QA_FILE))?;
+            let meta_stream = |key| {
+                manifest
+                    .as_deref()?
+                    .metadata
+                    .get(key)?
+                    .as_u64()
+                    .and_then(|value| u32::try_from(value).ok())
+            };
+            let media_opts = audio_options(
+                &current_edl,
+                &one_pace,
+                ingest.as_ref(),
+                meta_stream("reference_audio_stream"),
+                DonorStreams {
+                    russian: meta_stream("donor_ru_stream"),
+                    japanese: None,
+                },
+                watchdog_secs,
+            );
+            tracing::info!(
+                cuts = ?targets,
+                "Running closed-loop self-healing pass on risky cuts"
+            );
+            let healing_opts = HealingOptions {
+                enable_self_healing: settings.enable_self_healing,
+                max_auto_stretch: f64::from(settings.max_auto_stretch),
+                max_l_cut_ms: settings.max_l_cut_ms,
+            };
+            if let Some(healed_edl) = Box::pin(heal_risky_cuts_with_options(
+                directory,
+                &current_edl,
+                &one_pace,
+                &targets,
+                model_dir,
+                &media_opts,
+                &healing_opts,
+            ))
+            .await?
+            {
+                let (refined_edl, safe_cut_report) = Box::pin(refine_cuts_with_fixed_boundaries(
+                    &healed_edl,
+                    &one_pace,
+                    &media_opts,
+                    &Default::default(),
+                ))
+                .await?;
+                write_manifest(&directory.join(SAFE_CUT_EDL_FILE), &refined_edl)?;
+                write_manifest(&directory.join(SAFE_CUT_QA_FILE), &safe_cut_report)?;
+                let offset: Option<core_types::AudioOffsetReport> =
+                    read_optional_json(&directory.join(OFFSET_QA_FILE))?;
+                Box::pin(assemble(
+                    &refined_edl,
+                    &one_pace,
+                    offset.as_ref(),
+                    directory,
+                    &AssemblyOptions {
+                        media: media_opts,
+                        generate_telegram_mp4: settings.generate_telegram_mp4,
+                    },
+                ))
+                .await?;
+                current_edl = refined_edl;
+                report = Box::pin(qa_auditor::audit::audit(
+                    final_mkv,
+                    &current_edl,
+                    Some(&safe_cut_report),
+                    directory,
+                    options,
+                ))
+                .await?;
+                let min_score = settings.auto_approve_min_score.round() as u8;
+                let promoted = verdict_from_audit_with_min_score(
+                    u8::from(report.quality_score),
+                    report.critical_risky_cuts,
+                    report.container_ok,
+                    min_score,
+                );
+                report.verdict = match promoted {
+                    FinalVerdict::AutoApprove => JobStatus::AutoApprove,
+                    FinalVerdict::NeedsReview => JobStatus::NeedsReview,
+                    FinalVerdict::Failed => JobStatus::Failed,
+                };
+            }
+        }
+        let _ = edl_path;
+    }
+
+    Ok((current_edl, report))
 }

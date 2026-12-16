@@ -7,19 +7,21 @@ use tokio::{io::AsyncWriteExt, net::TcpListener};
 
 use super::*;
 
-#[test]
-fn studio_filter_and_clean_release_ranking() {
-    let media = Url::parse("https://example.invalid/episode.mkv").unwrap();
-    let release = |episode_number, studio: &str, quality, clean| DonorRelease {
+fn release(episode_number: u32, studio: &str, quality: DonorQuality, clean: bool) -> DonorRelease {
+    DonorRelease {
         episode_number,
         studio: studio.into(),
         quality,
         clean,
         torrent_url: None,
         torrent_file: None,
-        http_url: Some(media.clone()),
+        http_url: Some(Url::parse("https://example.invalid/episode.mkv").unwrap()),
         hls_url: None,
-    };
+    }
+}
+
+#[test]
+fn studio_filter_and_clean_release_ranking() {
     let releases = vec![
         release(42, "AniLibria", DonorQuality::BdRip, false),
         release(42, "AniLibria", DonorQuality::WebDl, true),
@@ -32,6 +34,39 @@ fn studio_filter_and_clean_release_ranking() {
     assert_eq!(selected[0].quality, DonorQuality::WebDl);
     assert!(selected[0].clean);
     assert_eq!(rank_releases(releases, 42, None)[0].studio, "AniDUB");
+}
+
+#[test]
+fn ani_media_and_shachiburi_share_catalog_and_torznab_aliases() {
+    use crate::{torznab_search_queries, torznab_title_matches};
+
+    let releases = vec![
+        release(42, "AniMedia", DonorQuality::BdRip, false),
+        release(42, "[АНИМЕДИА]", DonorQuality::WebDl, true),
+        release(42, "Shachiburi", DonorQuality::WebDl, true),
+        release(42, "[Шачибури]", DonorQuality::BdRip, true),
+    ];
+    assert_eq!(
+        rank_releases(releases.clone(), 42, Some("AniMedia"))[0].studio,
+        "[АНИМЕДИА]"
+    );
+    assert_eq!(
+        rank_releases(releases, 42, Some("шачибури"))[0].studio,
+        "[Шачибури]"
+    );
+    assert_eq!(
+        torznab_search_queries(42, Some("Шачибури")),
+        ["One Piece 042 Shachiburi", "One Piece 042 Шачибури"]
+    );
+    assert!(torznab_search_queries(42, None).contains(&"One Piece 042 Анимедиа".into()));
+    assert!(torznab_title_matches(
+        "One Piece 042 [Анимедиа] [WEB-DL]",
+        Some("AniMedia")
+    ));
+    assert!(!torznab_title_matches(
+        "One Piece 042 [NotAniMedia]",
+        Some("AniMedia")
+    ));
 }
 
 #[tokio::test]

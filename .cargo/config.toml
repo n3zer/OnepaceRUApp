@@ -1,0 +1,3 @@
+[env]
+# A process or Windows User override takes precedence on other installations.
+LIBCLANG_PATH = "C:/Users/kiril/AppData/Local/OnePace/Toolchains/LLVM/18.1.1/bin"

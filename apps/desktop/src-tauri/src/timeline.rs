@@ -1,22 +1,22 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
     time::UNIX_EPOCH,
 };
 
-use anyhow::{Context, Result, bail, ensure};
-use audio_engine::assembly::FINAL_MKV_FILE;
+use anyhow::{Context, Result, ensure};
+use audio_engine::{CalibrationOptions, assembly::FINAL_MKV_FILE, media};
 use core_types::{Edl, EdlSegment, EdlSegmentKind, Manifest};
 use serde::{Deserialize, Serialize};
 use tauri::Emitter;
-use tokio::process::Command;
 
 use crate::{Dashboard, EditableEdl, TimelineMarker, build_markers};
 
-const CACHE_FILE: &str = "timeline_cache.json";
+const CACHE_FILE: &str = "waveform_peaks.json";
 const TARGET_PEAK_BUCKETS: u64 = 1_500;
-const PEAK_SAMPLE_RATE: u64 = 2_000;
+const PEAK_SAMPLE_RATE: u32 = 2_000;
+const DONOR_BUCKET_MS: u64 = 25;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SubtitleEvent {
@@ -40,44 +40,34 @@ pub(crate) struct PlayerTimelineData {
     pub subtitles: Vec<SubtitleEvent>,
     pub markers: Vec<TimelineMarker>,
     pub waveform: WaveformPeaks,
+    pub donor_audio: BTreeMap<PathBuf, DonorAudio>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(crate) struct DonorAudio {
+    pub duration_ms: u64,
+    pub bucket_ms: u64,
+    pub peaks: Vec<f32>,
+}
+
+#[derive(Serialize, Deserialize)]
 pub(crate) struct PreviewSliceView {
     pub job_id: String,
     pub path: PathBuf,
     pub center_ms: u64,
     pub window_ms: u64,
+    pub preview_offset_ms: u64,
+    pub total_duration_ms: u64,
 }
 
 #[derive(Serialize, Deserialize)]
 struct TimelineCache {
     stamp: String,
+    duration_ms: u64,
     subtitles: Vec<SubtitleEvent>,
     waveform: WaveformPeaks,
-}
-
-#[derive(Deserialize)]
-struct ProbeStreams {
     #[serde(default)]
-    streams: Vec<ProbeStream>,
-}
-
-#[derive(Deserialize)]
-struct ProbeStream {
-    index: u32,
-    codec_type: String,
-    codec_name: Option<String>,
-    #[serde(default)]
-    disposition: ProbeDisposition,
-    #[serde(default)]
-    tags: BTreeMap<String, String>,
-}
-
-#[derive(Default, Deserialize)]
-struct ProbeDisposition {
-    #[serde(default)]
-    default: u8,
+    donor_audio: BTreeMap<PathBuf, DonorAudio>,
 }
 
 pub(crate) async fn transcribe(
@@ -114,7 +104,7 @@ pub(crate) async fn transcribe(
         crate::validate_edl(&edl)?;
         (dir, path, original, edl)
     };
-    let duration = edl.segments.last().map_or(0, |segment| segment.dst_end_ms);
+    let duration = edl.duration_ms();
     let (start, end) = range.unwrap_or((0, duration));
     let end = end.min(duration);
     ensure!(start < end, "Transcription range is outside the timeline");
@@ -130,7 +120,7 @@ pub(crate) async fn transcribe(
             Progress { job_id, percent },
         );
     };
-    let model_dir = crate::data_root(app)?.join("models");
+    let model_dir = state.settings.models_dir();
     progress(0);
     let updated = audio_engine::transcription::transcribe_edl_range(
         &dir, &edl, start, end, &model_dir, progress,
@@ -166,31 +156,35 @@ pub(crate) async fn load_timeline_data(
 ) -> Result<PlayerTimelineData> {
     let segments = edl.map(|edl| edl.segments.clone()).unwrap_or_default();
 
-    append_gap_markers(&segments, duration_ms, &mut markers);
-    markers.sort_by_key(|marker| marker.timestamp_ms);
-
     let final_mkv = dir.join(FINAL_MKV_FILE);
     let one_pace = manifest
         .and_then(|item| item.source_paths.get("one_pace"))
-        .filter(|path| path.is_file())
-        .cloned();
+        .map(|path| core_types::resolve_job_file(dir, path))
+        .filter(|path| path.is_file());
     let donor = manifest
         .and_then(|item| item.source_paths.get("donor"))
-        .filter(|path| path.is_file())
-        .cloned();
+        .map(|path| core_types::resolve_job_file(dir, path))
+        .filter(|path| path.is_file());
+    let mut donor_files: BTreeSet<_> = segments
+        .iter()
+        .filter_map(|segment| match &segment.kind {
+            EdlSegmentKind::Match { donor_file, .. } => Some(donor_file.as_path()),
+            _ => None,
+        })
+        .collect();
+    donor_files.retain(|path| path.is_file());
+    let donor_hint = metadata_stream(manifest, "donor_ru_stream");
 
-    let (jp_source, jp_hint) = if final_mkv.is_file() {
-        (Some(final_mkv.clone()), None)
-    } else {
-        (
-            one_pace.clone(),
-            metadata_stream(manifest, "reference_audio_stream"),
-        )
-    };
+    let jp_hint = one_pace
+        .as_ref()
+        .and_then(|_| metadata_stream(manifest, "reference_audio_stream"));
+    let jp_source = one_pace
+        .clone()
+        .or_else(|| final_mkv.is_file().then(|| final_mkv.clone()));
     let (ru_source, ru_hint) = if final_mkv.is_file() {
         (Some(final_mkv.clone()), None)
     } else {
-        (donor.clone(), metadata_stream(manifest, "donor_ru_stream"))
+        (donor.clone(), donor_hint)
     };
     let sub_source = if final_mkv.is_file() {
         Some(final_mkv.clone())
@@ -203,23 +197,55 @@ pub(crate) async fn load_timeline_data(
         ru_source.as_deref(),
         sub_source.as_deref(),
         duration_ms,
+        &donor_files,
+        (jp_hint, ru_hint, donor_hint),
     );
     let cache_path = dir.join(CACHE_FILE);
-    if let Some(cached) = crate::runner::read_json::<TimelineCache>(&cache_path)?
+    let read_path = cache_path.clone();
+    let cached = tokio::task::spawn_blocking(move || {
+        crate::runner::read_json::<TimelineCache>(&read_path)
+            .ok()
+            .flatten()
+    })
+    .await?;
+    if let Some(cached) = cached
         && cached.stamp == stamp
     {
+        append_gap_markers(&segments, cached.duration_ms, &mut markers);
+        markers.sort_by_key(|marker| marker.timestamp_ms);
         return Ok(PlayerTimelineData {
             job_id,
-            duration_ms,
+            duration_ms: cached.duration_ms,
             segments,
             subtitles: cached.subtitles,
             markers,
             waveform: cached.waveform,
+            donor_audio: cached.donor_audio,
         });
     }
 
+    let reference_duration = match jp_source.as_deref() {
+        Some(path) => media::stream_metadata(path, &CalibrationOptions::default())
+            .await
+            .ok()
+            .and_then(|probe| {
+                probe
+                    .format
+                    .as_ref()?
+                    .duration
+                    .as_deref()?
+                    .parse::<f64>()
+                    .ok()
+            })
+            .filter(|value| value.is_finite() && *value > 0.0)
+            .map_or(0, |value| (value * 1000.0).ceil() as u64),
+        None => 0,
+    };
+    let duration_ms = duration_ms.max(reference_duration);
+    append_gap_markers(&segments, duration_ms, &mut markers);
+    markers.sort_by_key(|marker| marker.timestamp_ms);
     let bucket_ms = (duration_ms.max(1) / TARGET_PEAK_BUCKETS).max(50);
-    let (subtitles, jp_peaks, ru_peaks) = tokio::try_join!(
+    let (subtitles, jp_audio, ru_audio, donor_audio) = tokio::try_join!(
         extract_subtitles(sub_source.as_deref()),
         extract_waveform(
             jp_source.as_deref(),
@@ -235,19 +261,32 @@ pub(crate) async fn load_timeline_data(
             true,
             bucket_ms
         ),
+        extract_donor_audio(&donor_files, donor_hint),
     )?;
 
+    let mut jp = jp_audio.peaks;
+    jp.resize(duration_ms.div_ceil(bucket_ms) as usize, 0.0);
     let waveform = WaveformPeaks {
         bucket_ms,
-        jp: jp_peaks,
-        ru: ru_peaks,
+        jp,
+        ru: ru_audio.peaks,
     };
-    let cache = TimelineCache {
-        stamp,
-        subtitles: subtitles.clone(),
-        waveform: waveform.clone(),
-    };
-    let _ = crate::write_json_atomic(dir, &cache_path, &cache);
+    if donor_audio.len() == donor_files.len() {
+        let cache = TimelineCache {
+            stamp,
+            duration_ms,
+            subtitles: subtitles.clone(),
+            waveform: waveform.clone(),
+            donor_audio: donor_audio.clone(),
+        };
+        let dir = dir.to_owned();
+        tokio::task::spawn_blocking(move || {
+            if let Err(error) = crate::write_json_atomic(&dir, &cache_path, &cache) {
+                tracing::debug!(%error, "Could not persist timeline waveform peaks");
+            }
+        })
+        .await?;
+    }
 
     Ok(PlayerTimelineData {
         job_id,
@@ -256,6 +295,7 @@ pub(crate) async fn load_timeline_data(
         subtitles,
         markers,
         waveform,
+        donor_audio,
     })
 }
 
@@ -291,14 +331,17 @@ fn append_gap_markers(
         gap_index += 1;
     };
 
-    for segment in segments {
-        if cursor < segment.dst_start_ms {
-            push_gap(cursor, segment.dst_start_ms);
+    let mut covered: Vec<(u64, u64)> = segments
+        .iter()
+        .filter(|segment| matches!(segment.kind, EdlSegmentKind::Match { .. }))
+        .map(|segment| (segment.dst_start_ms, segment.dst_end_ms))
+        .collect();
+    covered.sort_unstable();
+    for (start, end) in covered {
+        if cursor < start {
+            push_gap(cursor, start);
         }
-        if matches!(segment.kind, EdlSegmentKind::Gap) {
-            push_gap(segment.dst_start_ms, segment.dst_end_ms);
-        }
-        cursor = segment.dst_end_ms;
+        cursor = cursor.max(end);
     }
     if cursor < duration_ms {
         push_gap(cursor, duration_ms);
@@ -318,6 +361,8 @@ fn build_stamp(
     ru: Option<&Path>,
     sub: Option<&Path>,
     duration_ms: u64,
+    donors: &BTreeSet<&Path>,
+    hints: (Option<u32>, Option<u32>, Option<u32>),
 ) -> String {
     let file_sig = |path: Option<&Path>| -> String {
         let Some(path) = path else {
@@ -335,48 +380,26 @@ fn build_stamp(
             Err(_) => "missing".into(),
         }
     };
+    let donor_signatures: Vec<_> = donors.iter().map(|path| file_sig(Some(path))).collect();
     format!(
-        "{duration_ms}|{}|{}|{}",
+        "4|{duration_ms}|{}|{}|{}|{hints:?}|{donor_signatures:?}",
         file_sig(jp),
         file_sig(ru),
         file_sig(sub)
     )
 }
 
-async fn probe_streams(path: &Path) -> Result<Vec<ProbeStream>> {
-    let mut command = Command::new("ffprobe");
-    #[cfg(windows)]
-    command.creation_flags(0x0800_0000);
-    command
-        .args([
-            "-v",
-            "error",
-            "-protocol_whitelist",
-            "file",
-            "-show_entries",
-            "stream=index,codec_type,codec_name:stream_tags=language,title:stream_disposition=default",
-            "-of",
-            "json",
-            "-i",
-        ])
-        .arg(path);
-    let output = command
-        .output()
-        .await
-        .with_context(|| format!("Failed to launch ffprobe for {}", path.display()))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        bail!("ffprobe failed on {}: {}", path.display(), stderr.trim());
-    }
-    let parsed: ProbeStreams = serde_json::from_slice(&output.stdout)?;
-    Ok(parsed.streams)
-}
-
 async fn extract_subtitles(source: Option<&Path>) -> Result<Vec<SubtitleEvent>> {
     let Some(path) = source else {
         return Ok(Vec::new());
     };
-    let streams = probe_streams(path).await?;
+    let options = CalibrationOptions {
+        ffmpeg: crate::settings::resolve_tool_executable("ffmpeg"),
+        ffprobe: crate::settings::resolve_tool_executable("ffprobe"),
+        ..Default::default()
+    };
+    let probe = media::stream_metadata(path, &options).await?;
+    let streams = &probe.streams;
     let sub_stream = streams
         .iter()
         .filter(|stream| {
@@ -394,9 +417,7 @@ async fn extract_subtitles(source: Option<&Path>) -> Result<Vec<SubtitleEvent>> 
         return Ok(Vec::new());
     };
 
-    let mut command = Command::new("ffmpeg");
-    #[cfg(windows)]
-    command.creation_flags(0x0800_0000);
+    let mut command = media::tool_command(&options.ffmpeg);
     command
         .args([
             "-v",
@@ -423,12 +444,18 @@ async fn extract_waveform(
     explicit_stream: Option<u32>,
     prefer_default: bool,
     bucket_ms: u64,
-) -> Result<Vec<f32>> {
+) -> Result<DonorAudio> {
     let Some(path) = source else {
-        return Ok(Vec::new());
+        return Ok(DonorAudio::default());
     };
-    let streams = probe_streams(path).await?;
-    let audio_streams: Vec<&ProbeStream> = streams
+    let options = CalibrationOptions {
+        ffmpeg: crate::settings::resolve_tool_executable("ffmpeg"),
+        ffprobe: crate::settings::resolve_tool_executable("ffprobe"),
+        ..Default::default()
+    };
+    let probe = media::stream_metadata(path, &options).await?;
+    let streams = &probe.streams;
+    let audio_streams: Vec<_> = streams
         .iter()
         .filter(|stream| stream.codec_type == "audio")
         .collect();
@@ -462,40 +489,41 @@ async fn extract_waveform(
             }
         });
     let Some(stream) = chosen else {
-        return Ok(Vec::new());
+        return Ok(DonorAudio::default());
     };
 
-    let mut command = Command::new("ffmpeg");
-    #[cfg(windows)]
-    command.creation_flags(0x0800_0000);
-    command
-        .args([
-            "-v",
-            "error",
-            "-nostdin",
-            "-y",
-            "-protocol_whitelist",
-            "file",
-            "-i",
-        ])
-        .arg(path)
-        .args([
-            "-map",
-            &format!("0:{}", stream.index),
-            "-ac",
-            "1",
-            "-ar",
-            &PEAK_SAMPLE_RATE.to_string(),
-            "-f",
-            "f32le",
-            "-",
-        ]);
-    let output = command.output().await.context("Failed to launch ffmpeg")?;
-    if !output.status.success() {
-        return Ok(Vec::new());
+    let pcm = media::waveform_pcm(path, stream.index, PEAK_SAMPLE_RATE, 0.0, &options).await?;
+    let samples_per_bucket = (bucket_ms * u64::from(pcm.sample_rate()) / 1000).max(1) as usize;
+    let duration_ms = pcm.duration_ms();
+    let peaks =
+        tokio::task::spawn_blocking(move || media::peak_buckets(pcm.samples(), samples_per_bucket))
+            .await?;
+    Ok(DonorAudio {
+        duration_ms,
+        bucket_ms,
+        peaks,
+    })
+}
+
+async fn extract_donor_audio(
+    paths: &BTreeSet<&Path>,
+    hint: Option<u32>,
+) -> Result<BTreeMap<PathBuf, DonorAudio>> {
+    let mut donors = BTreeMap::new();
+    for &path in paths {
+        match extract_waveform(Some(path), &["ru", "rus"], hint, true, DONOR_BUCKET_MS).await {
+            Ok(audio) if audio.duration_ms > 0 => {
+                donors.insert(path.to_owned(), audio);
+            }
+            Ok(_) => {
+                tracing::warn!(donor = %path.display(), "Donor audio contains no waveform samples")
+            }
+            Err(error) => {
+                tracing::warn!(donor = %path.display(), %error, "Could not load donor audio")
+            }
+        }
     }
-    let samples_per_bucket = ((bucket_ms * PEAK_SAMPLE_RATE) / 1_000).max(1) as usize;
-    Ok(downsample_f32le_peaks(&output.stdout, samples_per_bucket))
+    Ok(donors)
 }
 
 fn parse_ass_dialogue(ass: &str) -> Vec<SubtitleEvent> {
@@ -570,23 +598,6 @@ fn clean_ass_text(raw: &str) -> String {
     normalized.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn downsample_f32le_peaks(pcm_bytes: &[u8], samples_per_bucket: usize) -> Vec<f32> {
-    let sample_step = samples_per_bucket.max(1);
-    let byte_step = sample_step * 4;
-    let mut peaks = Vec::with_capacity(pcm_bytes.len().div_ceil(byte_step));
-    for chunk in pcm_bytes.chunks(byte_step) {
-        let mut peak = 0.0_f32;
-        for sample in chunk.chunks_exact(4) {
-            let value = f32::from_le_bytes(sample.try_into().unwrap());
-            if value.is_finite() {
-                peak = peak.max(value.abs());
-            }
-        }
-        peaks.push((peak.clamp(0.0, 1.0) * 1_000.0).round() / 1_000.0);
-    }
-    peaks
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -623,8 +634,67 @@ Dialogue: 0,0:03:00.00,0:03:02.50,Default,,0,0,0,,{\\pos(320,200)}Hello\\hworld
     #[test]
     fn downsamples_f32le_samples_to_normalized_peaks() {
         let samples = [0.0_f32, -0.5, 0.25, 1.5, -0.2, 0.4];
-        let bytes: Vec<u8> = samples.into_iter().flat_map(f32::to_le_bytes).collect();
-        let peaks = downsample_f32le_peaks(&bytes, 2);
+        let peaks = media::peak_buckets(&samples, 2);
         assert_eq!(peaks, vec![0.5, 1.0, 0.4]);
+    }
+
+    #[tokio::test]
+    async fn japanese_waveform_covers_reference_past_the_edl_duration() {
+        let dir = tempfile::tempdir().unwrap();
+        let generated = media::tool_command(Path::new("ffmpeg"))
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=4",
+                "-c:a",
+                "pcm_s16le",
+                "-metadata:s:a:0",
+                "language=jpn",
+            ])
+            .arg(dir.path().join(FINAL_MKV_FILE))
+            .output()
+            .await
+            .unwrap();
+        assert!(generated.status.success());
+        let timeline =
+            load_timeline_data("wave-test".into(), dir.path(), None, None, 2_000, vec![])
+                .await
+                .unwrap();
+        assert_eq!(timeline.duration_ms, 4_000);
+        assert_eq!(
+            timeline.waveform.jp.len() as u64 * timeline.waveform.bucket_ms,
+            4_000
+        );
+        assert!(timeline.waveform.jp.last().copied().unwrap_or_default() > 0.01);
+        let cache_path = dir.path().join(CACHE_FILE);
+        let mut saved: TimelineCache = crate::runner::read_json(&cache_path).unwrap().unwrap();
+        saved.waveform.jp[0] = 0.9;
+        crate::write_json_atomic(dir.path(), &cache_path, &saved).unwrap();
+        let reopened =
+            load_timeline_data("wave-test".into(), dir.path(), None, None, 2_000, vec![])
+                .await
+                .unwrap();
+        assert_eq!(reopened.waveform.jp[0], 0.9);
+
+        let reference = fs::OpenOptions::new()
+            .write(true)
+            .open(dir.path().join(FINAL_MKV_FILE))
+            .unwrap();
+        reference
+            .set_times(
+                fs::FileTimes::new().set_modified(
+                    std::time::SystemTime::now() + std::time::Duration::from_secs(60),
+                ),
+            )
+            .unwrap();
+        drop(reference);
+        let refreshed =
+            load_timeline_data("wave-test".into(), dir.path(), None, None, 2_000, vec![])
+                .await
+                .unwrap();
+        assert_eq!(refreshed.waveform.jp[0], timeline.waveform.jp[0]);
     }
 }

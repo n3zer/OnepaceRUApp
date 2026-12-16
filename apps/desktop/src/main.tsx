@@ -1,9 +1,11 @@
 import { StrictMode, useCallback, useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import { Activity, AudioLines, Check, ChevronDown, ChevronRight, CircleAlert, CircleCheck, Clock3, Clapperboard, LayoutDashboard, ListVideo, LoaderCircle, Pause, Play, Plus, RotateCcw, Search, ShieldCheck, Terminal, Trash2, X } from 'lucide-react'
+import { Activity, AudioLines, Check, ChevronDown, ChevronRight, CircleAlert, CircleCheck, Clock3, Clapperboard, Layers, LayoutDashboard, ListVideo, LoaderCircle, Pause, Play, Plus, RotateCcw, Search, Settings as SettingsIcon, ShieldCheck, Terminal, Trash2, X } from 'lucide-react'
 import '@fontsource-variable/manrope'
-import { api, native, subscribe, type Episode, type Job, type QaView, type Selection, type Stage } from './api'
+import { api, native, subscribe, type AppSettings, type Episode, type Job, type QaView, type Selection, type Stage } from './api'
+import { BatchArcDialog } from './batch-arc-dialog'
 import { CatalogDialog, DeleteJobDialog, QaDialog, QueueDialog } from './dialogs'
+import { DEFAULT_APP_SETTINGS, SettingsDialog } from './settings-dialog'
 import { JobConsole } from './job-console'
 import './styles.css'
 
@@ -78,6 +80,9 @@ function App() {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [catalogOpen, setCatalogOpen] = useState(false)
+  const [batchArcOpen, setBatchArcOpen] = useState(false)
+  const [settingsOpen, setSettingsOpen] = useState(false)
+  const [appSettings, setAppSettings] = useState<AppSettings>(DEFAULT_APP_SETTINGS)
   const [queueArc, setQueueArc] = useState<string | null>(null)
   const [syncingCatalog, setSyncingCatalog] = useState(false)
   const [catalogError, setCatalogError] = useState('')
@@ -128,6 +133,7 @@ function App() {
       if (mounted) { stop = unsubscribe; void readCatalog(); void refresh() } else unsubscribe()
     }, (cause: unknown) => { if (mounted) { setError(String(cause)); void readCatalog(); void refresh() } })
     void refresh()
+    api.getAppSettings().then((loaded) => { if (mounted) setAppSettings(loaded) }).catch(() => {})
     const interval = native ? setInterval(schedule, 5_000) : undefined
     return () => { mounted = false; request.current += 1; stop?.(); clearTimeout(timer); clearInterval(interval) }
   }, [refresh])
@@ -204,7 +210,7 @@ function App() {
       <div className="sidebar-footer" title="Local workspace"><span className="workspace-icon"><Activity size={17} /></span><div><strong>Local workspace</strong><span>OnePace Sync</span></div></div>
     </aside>
     <main id="dashboard" className="workspace">
-      <header className="topbar"><div>Workspace <ChevronRight size={13} /> <strong>Dashboard</strong></div><span className="connection"><i />{native ? 'Desktop connected' : 'Preview data'}</span></header>
+      <header className="topbar"><div>Workspace <ChevronRight size={13} /> <strong>Dashboard</strong></div><div className="topbar-actions"><button type="button" className="topbar-settings-btn" onClick={() => setBatchArcOpen(true)}><Layers size={14} />Batch Arc</button><button type="button" className="topbar-settings-btn" onClick={() => setSettingsOpen(true)}><SettingsIcon size={14} />Settings</button><span className="connection"><i />{native ? 'Desktop connected' : 'Preview data'}</span></div></header>
       <div className="content">
         <div className="page-title"><div><h1>Sync dashboard</h1><p>Track episode batches and review sync quality.</p></div><button className="primary-button" type="button" onClick={() => setQueueArc('')}><Plus size={18} strokeWidth={2.4} />Queue batch</button></div>
 
@@ -232,7 +238,9 @@ function App() {
       </div>
     </main>
     {catalogOpen && <CatalogDialog episodes={catalog} catalogSync={catalogSync} onQueue={(arc) => { setCatalogOpen(false); setQueueArc(arc) }} onClose={() => setCatalogOpen(false)} />}
-    {queueArc !== null && <QueueDialog episodes={catalog} initialArc={queueArc} catalogSync={catalogSync} onQueue={queue} onClose={() => setQueueArc(null)} />}
+    {batchArcOpen && <BatchArcDialog settings={appSettings} onQueueUpdated={() => void refresh()} onOpenTimeline={(jobId) => { void api.play(jobId).catch((cause) => setError(cause instanceof Error ? cause.message : String(cause))) }} onClose={() => setBatchArcOpen(false)} />}
+    {settingsOpen && <SettingsDialog initial={appSettings} onSaved={(next) => setAppSettings(next)} onClose={() => setSettingsOpen(false)} />}
+    {queueArc !== null && <QueueDialog episodes={catalog} initialArc={queueArc} preferredStudios={appSettings.preferred_studios} catalogSync={catalogSync} onQueue={queue} onClose={() => setQueueArc(null)} />}
     {inspecting && <QaDialog title={inspecting.title} data={inspecting.data} onUpdate={(next) => setInspecting((current) => current ? { ...current, data: next } : null)} onClose={() => setInspecting(null)} />}
     {consoleJob && <JobConsole key={consoleJob.event.job_id} jobId={consoleJob.event.job_id} title={episodeById.get(consoleJob.episode_id)?.title ?? consoleJob.episode_id} onClose={() => setConsoleJob(null)} />}
     {deletingJob && <DeleteJobDialog title={episodeById.get(deletingJob.episode_id)?.title ?? deletingJob.episode_id} onClose={() => setDeletingJob(null)} onDelete={async () => {

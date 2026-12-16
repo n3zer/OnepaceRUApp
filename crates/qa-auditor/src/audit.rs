@@ -26,12 +26,16 @@ pub const STAGE: &str = "audit";
 const MAX_DELTA_MS: f64 = 100.0;
 const MAX_TRUE_PEAK_DBTP: f64 = -0.5;
 const MAX_JUMP_LU: f64 = 4.0;
+const VOICEOVER_MAX_JUMP_LU: f64 = 20.0;
+const VOICEOVER_SILENCE_FLOOR_LUFS: f64 = -35.0;
+const SEVERE_SUBTITLE_CUT_RMS: f64 = 0.10;
 
 #[derive(Debug, Clone)]
 pub struct AuditOptions {
     pub ffmpeg: PathBuf,
     pub ffprobe: PathBuf,
     pub watchdog: Duration,
+    pub auto_approve_min_score: u8,
 }
 
 impl Default for AuditOptions {
@@ -40,6 +44,7 @@ impl Default for AuditOptions {
             ffmpeg: "ffmpeg".into(),
             ffprobe: "ffprobe".into(),
             watchdog: Duration::from_secs(600),
+            auto_approve_min_score: 90,
         }
     }
 }
@@ -57,6 +62,20 @@ pub struct AuditReport {
 impl AuditReport {
     pub fn issues(&self) -> impl Iterator<Item = &QaIssue> {
         self.qa.stage_reports.iter().flat_map(|stage| &stage.issues)
+    }
+
+    /// Unique cut timestamps that triggered critical `RISKY_CUT` failures
+    /// (`SPEECH_ENERGY_AT_CUT` or severe `SUBTITLE_COLLISION`).
+    pub fn critical_cut_timestamps(&self) -> Vec<u64> {
+        let mut points: BTreeSet<u64> = self
+            .issues()
+            .filter(|issue| issue.code == "RISKY_CUT")
+            .filter_map(|issue| issue.timestamp_ms)
+            .collect();
+        if points.is_empty() && self.critical_risky_cuts > 0 {
+            points.extend(self.reel_timestamps_ms.iter().copied());
+        }
+        points.into_iter().collect()
     }
 
     pub async fn save_checkpoint(
@@ -113,22 +132,50 @@ pub async fn audit(
     let mut metrics = BTreeMap::new();
     let mut reel_points = timeline.gap_transitions.clone();
     let mut risky_points = BTreeSet::new();
+    let mut minor_subtitle_warnings = 0usize;
     if let Some(safe_cuts) = safe_cuts {
         for cut in &safe_cuts.cuts {
             if let Some(finding) = &cut.issue {
-                let reason = match finding.reason {
-                    RiskReason::SpeechEnergyAtCut => "SPEECH_ENERGY_AT_CUT",
-                    RiskReason::SubtitleCollision => "SUBTITLE_COLLISION",
-                };
-                risky_points.insert(cut.refined_ms);
-                issues.push(issue(
-                    "RISKY_CUT",
-                    format!(
-                        "{reason} (pre/post 50 ms RMS: {:?} / {:?})",
-                        cut.pre_rms_50ms, cut.post_rms_50ms
-                    ),
-                    Some(cut.refined_ms),
-                ));
+                let peak_rms = cut
+                    .pre_rms_50ms
+                    .into_iter()
+                    .chain(cut.post_rms_50ms)
+                    .fold(0.0_f64, f64::max);
+                match finding.reason {
+                    RiskReason::SpeechEnergyAtCut => {
+                        risky_points.insert(cut.refined_ms);
+                        issues.push(issue(
+                            "RISKY_CUT",
+                            format!(
+                                "SPEECH_ENERGY_AT_CUT (pre/post 50 ms RMS: {:?} / {:?})",
+                                cut.pre_rms_50ms, cut.post_rms_50ms
+                            ),
+                            Some(cut.refined_ms),
+                        ));
+                    }
+                    RiskReason::SubtitleCollision if peak_rms > SEVERE_SUBTITLE_CUT_RMS => {
+                        risky_points.insert(cut.refined_ms);
+                        issues.push(issue(
+                            "RISKY_CUT",
+                            format!(
+                                "SUBTITLE_COLLISION (pre/post 50 ms RMS: {:?} / {:?})",
+                                cut.pre_rms_50ms, cut.post_rms_50ms
+                            ),
+                            Some(cut.refined_ms),
+                        ));
+                    }
+                    RiskReason::SubtitleCollision => {
+                        minor_subtitle_warnings += 1;
+                        issues.push(issue(
+                            "SUBTITLE_COLLISION",
+                            format!(
+                                "Minor subtitle overlap without severe speech discontinuity (pre/post 50 ms RMS: {:?} / {:?})",
+                                cut.pre_rms_50ms, cut.post_rms_50ms
+                            ),
+                            Some(cut.refined_ms),
+                        ));
+                    }
+                }
             }
         }
         reel_points.extend(&risky_points);
@@ -189,8 +236,18 @@ pub async fn audit(
                     ));
                 }
             }
+            let voice_over = is_single_track_voice_over(output_dir);
+            let max_jump_lu = if voice_over {
+                VOICEOVER_MAX_JUMP_LU
+            } else {
+                MAX_JUMP_LU
+            };
+            let min_lu = voice_over.then_some(VOICEOVER_SILENCE_FLOOR_LUFS);
             for &cut in &timeline.cuts {
-                if let Some(jump) = loudness.jump_at(cut).filter(|jump| *jump > MAX_JUMP_LU) {
+                if let Some(jump) = loudness
+                    .jump_at_with_floor(cut, min_lu)
+                    .filter(|jump| *jump > max_jump_lu)
+                {
                     jumps += 1;
                     issues.push(issue(
                         "LOUDNESS_JUMP",
@@ -207,8 +264,7 @@ pub async fn audit(
             );
             if !reel_timestamps_ms.is_empty() {
                 media::build_reel(
-                    final_mkv,
-                    probe.russian,
+                    &loudness.audio.pcm,
                     audio_end,
                     &reel_timestamps_ms,
                     &staged_reel,
@@ -220,6 +276,10 @@ pub async fn audit(
     }
 
     metrics.insert("loudness_jumps".into(), jumps as f64);
+    metrics.insert(
+        "subtitle_collision_warnings".into(),
+        minor_subtitle_warnings as f64,
+    );
     let gap_pct = 100.0 - timeline.coverage_pct;
     let risky = risky_points.len();
     // Coverage is weighted separately from measured audio defects and risky edits.
@@ -239,7 +299,8 @@ pub async fn audit(
     if risky > 5 {
         score = score.min(69);
     }
-    let verdict = disposition(score, risky, media_ok);
+    let verdict =
+        disposition_with_min_score(score, risky, media_ok, options.auto_approve_min_score);
     let qa_verdict = match verdict {
         JobStatus::AutoApprove => QaVerdict::Pass,
         JobStatus::NeedsReview => QaVerdict::Warn,
@@ -292,14 +353,47 @@ pub async fn audit(
     Ok(report)
 }
 
+#[cfg(test)]
 fn disposition(score: u8, risky: usize, media_ok: bool) -> JobStatus {
+    disposition_with_min_score(score, risky, media_ok, 90)
+}
+
+fn disposition_with_min_score(
+    score: u8,
+    risky: usize,
+    media_ok: bool,
+    min_auto_approve_score: u8,
+) -> JobStatus {
     if !media_ok || score < 70 || risky > 5 {
         JobStatus::Failed
-    } else if score < 90 || risky > 0 {
+    } else if score < min_auto_approve_score.clamp(50, 100) || risky > 0 {
         JobStatus::NeedsReview
     } else {
         JobStatus::AutoApprove
     }
+}
+
+#[derive(Deserialize)]
+struct IngestQaMeta {
+    audio: Option<IngestAudioMeta>,
+}
+
+#[derive(Deserialize)]
+struct IngestAudioMeta {
+    donor_japanese_stream: Option<u32>,
+    donor_russian_stream: Option<u32>,
+}
+
+fn is_single_track_voice_over(output_dir: &Path) -> bool {
+    let Ok(bytes) = fs::read(output_dir.join("ingest_qa.json")) else {
+        return false;
+    };
+    let Ok(ingest) = serde_json::from_slice::<IngestQaMeta>(&bytes) else {
+        return false;
+    };
+    ingest.audio.is_some_and(|audio| {
+        audio.donor_japanese_stream.is_none() && audio.donor_russian_stream.is_some()
+    })
 }
 
 fn issue(code: &str, message: impl Into<String>, timestamp_ms: Option<u64>) -> QaIssue {
@@ -318,32 +412,43 @@ struct Timeline {
 
 impl Timeline {
     fn from_edl(edl: &Edl) -> Self {
-        let end = edl.segments.last().map_or(0, |segment| segment.dst_end_ms);
+        let end = edl.duration_ms();
         let mut cuts = BTreeSet::new();
         let mut gap_transitions = BTreeSet::new();
-        let mut previous_match_end = None;
-        let mut covered = 0;
+        let mut covered_ranges: Vec<(u64, u64)> = Vec::new();
         for segment in &edl.segments {
             if !matches!(segment.kind, EdlSegmentKind::Match { .. }) {
                 continue;
             }
             let start = segment.dst_start_ms;
-            covered += segment.dst_end_ms - start;
+            covered_ranges.push((start, segment.dst_end_ms));
             if start > 0 {
                 cuts.insert(start);
-                if previous_match_end != Some(start) {
-                    gap_transitions.insert(start);
-                    if let Some(previous) = previous_match_end {
-                        cuts.insert(previous);
-                        gap_transitions.insert(previous);
-                    }
-                }
             }
-            previous_match_end = Some(segment.dst_end_ms);
+            if segment.dst_end_ms < end {
+                cuts.insert(segment.dst_end_ms);
+            }
         }
-        if let Some(previous) = previous_match_end.filter(|previous| *previous < end) {
-            cuts.insert(previous);
-            gap_transitions.insert(previous);
+        covered_ranges.sort_unstable();
+        let mut merged_ranges: Vec<(u64, u64)> = Vec::new();
+        for (start, seg_end) in covered_ranges {
+            if let Some((_, last_end)) = merged_ranges.last_mut()
+                && start <= *last_end
+            {
+                *last_end = (*last_end).max(seg_end);
+            } else {
+                merged_ranges.push((start, seg_end));
+            }
+        }
+        let mut covered = 0_u64;
+        for (start, seg_end) in merged_ranges {
+            covered += seg_end - start;
+            if start > 0 {
+                gap_transitions.insert(start);
+            }
+            if seg_end < end {
+                gap_transitions.insert(seg_end);
+            }
         }
         let coverage_pct = if end > 0 {
             100.0 * covered as f64 / end as f64

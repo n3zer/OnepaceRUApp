@@ -106,7 +106,7 @@ async fn ingest_produces_qa_and_previews_for_untagged_avi_tracks() {
     fixture(&one_pace, &[121]).await;
     fixture(&donor, &[42, 121]).await;
     let output_dir = temp.path().join("job");
-    let options = IngestOptions::new(one_pace, donor.clone(), output_dir.clone());
+    let mut options = IngestOptions::new(one_pace, donor.clone(), output_dir.clone());
     let report = ingest(&options).await.unwrap();
     assert_eq!(report.status, JobStatus::Running, "{:?}", report.qa.issues);
     assert_eq!(report.qa.verdict, QaVerdict::Pass);
@@ -149,6 +149,22 @@ async fn ingest_produces_qa_and_previews_for_untagged_avi_tracks() {
     assert_eq!(ambiguous.status, JobStatus::WaitUserTrack);
     assert_eq!(ambiguous.audio.donor_russian_stream, None);
     assert_eq!(ambiguous.qa.debug_artifact_paths.len(), 2);
+
+    options.donor_ru_stream = Some(1);
+    let selected = ingest(&options).await.unwrap();
+    assert_eq!(selected.status, JobStatus::Running);
+    assert_eq!(selected.audio.donor_russian_stream, Some(1));
+
+    options.donor_ru_stream = Some(99);
+    let invalid = ingest(&options).await.unwrap();
+    assert_eq!(invalid.status, JobStatus::WaitUserTrack);
+    assert!(
+        invalid
+            .qa
+            .issues
+            .iter()
+            .any(|issue| issue.code == "invalid_donor_track")
+    );
 }
 
 #[tokio::test]

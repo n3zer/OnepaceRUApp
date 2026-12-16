@@ -1,6 +1,8 @@
 //! SQLite-backed orchestration for media jobs.
 
 mod checkpoint;
+pub mod housekeeping;
+pub mod pairing;
 mod process;
 mod queue;
 #[cfg(test)]
@@ -16,7 +18,8 @@ use std::{
 
 pub use checkpoint::{MANIFEST_CHECKPOINT_KEY, ManifestCheckpoint};
 pub use core_types::{JobStatus, QaIssue};
-pub use process::{ProcessError, ProcessOutput, run_process_with_watchdog};
+pub use housekeeping::post_approve_housekeeping;
+pub use process::{ProcessError, ProcessOutput, run_process_streaming, run_process_with_watchdog};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::{
@@ -131,11 +134,39 @@ pub enum RunScope {
     Job(String),
 }
 
+pub const SELF_HEAL_METADATA_KEY: &str = "self_heal_attempted";
+
 #[derive(Debug, Clone, Copy)]
 pub enum FinalVerdict {
     AutoApprove,
     NeedsReview,
     Failed,
+}
+
+/// Evaluates final pipeline verdict after audio QA (and any self-healing pass):
+/// promotes to `AutoApprove` once `critical_risky_cuts == 0` and score passes threshold.
+pub fn verdict_from_audit(
+    score: u8,
+    critical_risky_cuts: usize,
+    container_ok: bool,
+) -> FinalVerdict {
+    verdict_from_audit_with_min_score(score, critical_risky_cuts, container_ok, 90)
+}
+
+/// Evaluates final pipeline verdict against a configurable `min_auto_approve_score`.
+pub fn verdict_from_audit_with_min_score(
+    score: u8,
+    critical_risky_cuts: usize,
+    container_ok: bool,
+    min_auto_approve_score: u8,
+) -> FinalVerdict {
+    if !container_ok || score < 70 || critical_risky_cuts > 5 {
+        FinalVerdict::Failed
+    } else if critical_risky_cuts == 0 && score >= min_auto_approve_score.clamp(50, 100) {
+        FinalVerdict::AutoApprove
+    } else {
+        FinalVerdict::NeedsReview
+    }
 }
 
 impl From<FinalVerdict> for JobStatus {
@@ -213,6 +244,10 @@ pub enum PipelineError {
     UnknownArc(String),
     #[error("pipeline job {0} does not exist")]
     UnknownJob(String),
+    #[error(
+        "Job is still processing. Pause it and wait for the current stage to stop before deleting it."
+    )]
+    DeleteActiveJob,
     #[error("cannot {operation} job {job_id} in state {state:?}")]
     InvalidControl {
         job_id: String,
@@ -272,6 +307,21 @@ impl PipelineManager {
         Ok(batch)
     }
 
+    pub async fn prepare_local_batch(
+        &self,
+        specs: &[pairing::LocalBatchPairSpec],
+        reverify_approved: bool,
+    ) -> Result<pairing::PreparedBatchArc, PipelineError> {
+        let (prepared, jobs) = self
+            .queue
+            .prepare_local_batch(specs, &self.jobs_root, reverify_approved)
+            .await?;
+        for job in jobs {
+            self.emit(job.event);
+        }
+        Ok(prepared)
+    }
+
     pub async fn jobs(&self, scope: &RunScope) -> Result<Vec<QueuedJob>, PipelineError> {
         self.queue.jobs(scope).await
     }
@@ -299,6 +349,12 @@ impl PipelineManager {
     pub async fn cancel(&self, id: &str) -> Result<(), PipelineError> {
         self.control(id, queue::Control::Cancel).await
     }
+
+    /// Remove an inactive job and its dependent database records from the queue.
+    pub async fn delete_job(&self, id: &str) -> Result<(), PipelineError> {
+        self.queue.delete_job(id).await
+    }
+
     pub async fn reprioritize(&self, id: &str, priority: i64) -> Result<(), PipelineError> {
         self.control(id, queue::Control::Prioritize(priority)).await
     }
@@ -356,28 +412,35 @@ impl PipelineManager {
         let interruptible = runner.interruptible(job.event.stage);
         let (tx, mut progress) = watch::channel(0.0);
         let stage = runner.run_stage(job.clone(), StageProgress(tx));
-        tokio::pin!(stage);
-        let mut poll = time::interval(Duration::from_millis(100));
-        loop {
-            tokio::select! {
-                result = &mut stage => {
-                    let finished = self.queue.finish(&job, result).await?;
-                    self.queue.sync_manifest(&job.event.job_id).await?;
-                    self.emit(finished.event);
-                    return Ok(());
-                }
-                Ok(()) = progress.changed() => {
-                    let pct = *progress.borrow_and_update();
-                    if let Some(updated) = self.queue.progress(&job, pct).await? { self.emit(updated.event); }
-                }
-                _ = poll.tick(), if interruptible => {
-                    if let Some(cancelled) = self.queue.release_cancelled(&job.event.job_id).await? {
-                        self.emit(cancelled.event);
-                        return Ok(());
+        let monitor = async {
+            let mut poll = time::interval(Duration::from_millis(100));
+            loop {
+                tokio::select! {
+                    Ok(()) = progress.changed() => {
+                        let pct = *progress.borrow_and_update();
+                        if let Some(updated) = self.queue.progress(&job, pct).await? {
+                            self.emit(updated.event);
+                        }
+                    }
+                    _ = poll.tick(), if interruptible => {
+                        if let Some(cancelled) = self.queue.release_cancelled(&job.event.job_id).await? {
+                            return Ok::<_, PipelineError>(cancelled);
+                        }
                     }
                 }
             }
-        }
+        };
+        // Keep polling the runner when queue updates are waiting for a SQLite write lock.
+        let event = tokio::select! {
+            result = stage => {
+                let finished = self.queue.finish(&job, result).await?;
+                self.queue.sync_manifest(&job.event.job_id).await?;
+                finished.event
+            }
+            cancelled = monitor => cancelled?.event,
+        };
+        self.emit(event);
+        Ok(())
     }
 
     fn emit(&self, event: ProgressEvent) {

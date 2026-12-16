@@ -1,7 +1,8 @@
 .tl-dock { position: relative; flex: none; display: flex; flex-direction: column; min-height: 0; background: #0e141c; border-top: 1px solid var(--line); }
 .tl-resize { position: absolute; top: -3px; left: 0; right: 0; height: 7px; cursor: ns-resize; z-index: 20; }
 .tl-resize:hover { background: #75e2be33; }
-.tl-header { flex: none; display: flex; align-items: center; gap: 10px; padding: 5px 12px; border-bottom: 1px solid #1f2a37; font-size: 12px; color: var(--text); }
+.tl-header { flex: none; display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; padding: 5px 12px; border-bottom: 1px solid #1f2a37; font-size: 12px; color: var(--text); }
+.tl-header-hint { color: var(--secondary); font-size: 11px; white-space: nowrap; }
 .tl-header-actions { display: flex; align-items: center; gap: 6px; margin-left: auto; flex-wrap: wrap; justify-content: flex-end; }
 .tl-dirty { color: #e8cf86; font-size: 11px; font-weight: 700; }
 .tl-btn { display: inline-flex; align-items: center; gap: 5px; min-height: 26px; padding: 0 9px; border: 1px solid #2e3c4c; border-radius: 5px; background: #151f2b; color: #d5e2ee; font-size: 11px; font-weight: 700; white-space: nowrap; }
@@ -18,15 +19,16 @@
 .tl-ruler { background: #101821; cursor: pointer; }
 .tl-tick { position: absolute; top: 4px; padding-left: 4px; border-left: 1px solid #3a4a5d; color: #8fa1b5; font-size: 10px; font-variant-numeric: tabular-nums; pointer-events: none; height: 100%; }
 
-.tl-sub { position: absolute; top: 3px; height: 20px; z-index: 2; overflow: hidden; padding: 2px 4px; border: 1px solid #7b8cff66; border-radius: 3px; background: #6a7bff2e; color: #cdd5ff; font-size: 10px; white-space: nowrap; text-overflow: ellipsis; cursor: pointer; }
+.tl-sub { position: absolute; top: 2px; height: 18px; z-index: 2; overflow: hidden; padding: 1px 4px; border: 1px solid #7b8cff66; border-radius: 3px; background: #6a7bff2e; color: #cdd5ff; font-size: 10px; white-space: nowrap; text-overflow: ellipsis; cursor: pointer; }
 .tl-sub:hover { background: #6a7bff55; }
 
-.tl-clip { position: absolute; top: 6px; bottom: 6px; z-index: 3; display: flex; align-items: center; gap: 6px; padding: 0 9px; overflow: hidden; border: 2px solid #31ba82; border-radius: 6px; background: #1c4a3acc; color: #eaf7f1; font-size: 11px; cursor: grab; user-select: none; touch-action: none; }
+.tl-clip { position: absolute; top: 3px; bottom: 3px; z-index: 3; display: flex; align-items: center; gap: 6px; padding: 0 8px; overflow: hidden; border: 2px solid #31ba82; border-radius: 6px; background: #1c4a3acc; color: #eaf7f1; font-size: 11px; cursor: grab; user-select: none; touch-action: none; }
 .tl-clip:active { cursor: grabbing; }
 .tl-clip.minor { border-color: #e0a33a; background: #4d3a1acc; }
 .tl-clip.risky { border-color: #f04856; background: #5a2029cc; }
 .tl-clip.gap { border-color: #5c6a7d; border-style: dashed; background: repeating-linear-gradient(135deg, #2a3341cc 0 6px, #232c39cc 6px 12px); cursor: pointer; }
 .tl-clip.selected { box-shadow: 0 0 0 2px #ffffff99; }
+.tl-clip-waveform { position: absolute; top: 0; pointer-events: none; z-index: -1; }
 .tl-caption { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; pointer-events: none; }
 .tl-inline { flex: 1; min-width: 40px; height: 22px; padding: 0 6px; border: 1px solid #75e2be; border-radius: 4px; background: #0b1016; color: #fff; font-size: 11px; }
 .tl-speed { flex: none; padding: 1px 6px; border-radius: 99px; background: #0b1016b3; color: #a7f0d6; font-size: 10px; font-weight: 850; font-variant-numeric: tabular-nums; pointer-events: none; }
@@ -36,6 +38,25 @@
 .tl-handle:hover { background: #ffffff66; }
 .tl-handle.left { left: 0; }
 .tl-handle.right { right: 0; }
+.tl-lcut-tail {
+  position: absolute; top: 8px; bottom: 8px; z-index: 4; pointer-events: none;
+  display: flex; align-items: center; justify-content: flex-end; padding-right: 4px; overflow: hidden;
+  border: 1px dashed #75e2beaa; border-left: 0; border-radius: 0 6px 6px 0;
+  background: linear-gradient(90deg, rgba(117, 226, 190, 0.32) 0%, rgba(117, 226, 190, 0.06) 100%);
+  color: #b7f5e1; font-size: 9px; font-weight: 800;
+}
+.tl-fade { position: absolute; top: 0; bottom: 0; z-index: 1; pointer-events: none; }
+.tl-fade.in { left: 0; }
+.tl-fade.out { right: 0; }
+.tl-fade::before { content: ''; position: absolute; inset: 0; background: #a1ffe234; }
+.tl-fade.in::before { clip-path: polygon(0 100%, 100% 0, 100% 100%); }
+.tl-fade.out::before { clip-path: polygon(0 0, 100% 100%, 0 100%); }
+.tl-fade-handle { position: absolute; top: 0; width: 14px; height: 13px; padding: 0; border: 1px solid #c2f7eb; border-radius: 3px; background: #21604e; cursor: ew-resize; pointer-events: auto; }
+.tl-fade.in .tl-fade-handle { left: max(0px, calc(100% - 7px)); }
+.tl-fade.out .tl-fade-handle { right: max(0px, calc(100% - 7px)); }
+.tl-crossfade { position: absolute; height: 22px; z-index: 6; pointer-events: none; background: #94eecb4a; border-block: 1px solid #94eecb85; }
+.tl-crossfade .tl-btn { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); pointer-events: auto; }
+.tl-fade-ms { width: 67px; color: var(--text); background: #101721; border: 1px solid #303d4d; border-radius: 4px; padding: 3px; }
 
 .tl-flag { position: absolute; top: 4px; z-index: 3; width: 18px; height: 20px; padding: 0; transform: translateX(-50%); border: 1px solid #ffffff55; border-radius: 3px; color: #fff; font-size: 10px; font-weight: 900; }
 .tl-flag.risky { background: #f04856; }
@@ -51,3 +72,10 @@
 .tl-group { display: inline-flex; align-items: center; gap: 5px; color: var(--secondary); font-weight: 700; }
 .tl-group input[type=range] { width: 90px; accent-color: var(--mint); }
 .tl-hint { color: var(--secondary); }
+.tl-drag-badge {
+  position: fixed; z-index: 50; pointer-events: none;
+  padding: 2px 8px; border: 1px solid #497566; border-radius: 999px;
+  background: #10241d; color: #a7f0d6; font-size: 11px; font-weight: 800;
+  font-variant-numeric: tabular-nums; box-shadow: 0 4px 12px #0009;
+}
+.tl-drag-badge.warn { border-color: #c98a22; background: #2c210b; color: #ffd47a; }

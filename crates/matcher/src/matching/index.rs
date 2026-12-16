@@ -1,7 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
-pub(super) const MAX_HITS: usize = 24;
+pub(super) const MAX_HITS: usize = 64;
 const MAX_BUCKET: usize = 192;
+const CLUSTER_GAP_FRAMES: usize = 25;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(super) struct Position {
@@ -95,7 +96,23 @@ impl<'a> MultiIndex<'a> {
         let anchor_distance = hits
             .first()
             .map(|best| best.distance + 2)
-            .filter(|&threshold| hits.get(4).is_none_or(|next| next.distance > threshold));
+            .filter(|&threshold| {
+                let mut near: Vec<_> = hits
+                    .iter()
+                    .filter(|hit| hit.distance <= threshold)
+                    .map(|hit| hit.position)
+                    .collect();
+                near.sort_unstable();
+                let clusters = near
+                    .windows(2)
+                    .filter(|pair| {
+                        pair[0].donor != pair[1].donor
+                            || pair[1].frame - pair[0].frame > CLUSTER_GAP_FRAMES
+                    })
+                    .count()
+                    + usize::from(!near.is_empty());
+                clusters <= 4
+            });
         hits.truncate(MAX_HITS);
         Row {
             hits,

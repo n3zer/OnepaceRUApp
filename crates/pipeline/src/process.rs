@@ -46,11 +46,19 @@ pub async fn run_process_with_watchdog(
     timeout: Duration,
     cancel: impl Future<Output = ()>,
 ) -> Result<ProcessOutput, ProcessError> {
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+    command.stdin(Stdio::null()).stdout(Stdio::null());
+    run_process_streaming(command, timeout, cancel, |_| {}).await
+}
+
+/// Run with the same process-tree watchdog while forwarding each stderr chunk.
+/// The caller controls stdin and stdout for machine-readable media data.
+pub async fn run_process_streaming(
+    mut command: Command,
+    timeout: Duration,
+    cancel: impl Future<Output = ()>,
+    mut on_stderr: impl FnMut(&[u8]),
+) -> Result<ProcessOutput, ProcessError> {
+    command.stderr(Stdio::piped()).kill_on_drop(true);
     let mut tree = platform::ProcessTree::prepare(&mut command)?;
     let mut child = command.spawn()?;
     if let Err(error) = tree.attach(&child) {
@@ -59,13 +67,14 @@ pub async fn run_process_with_watchdog(
     }
     let mut stderr = child.stderr.take().expect("stderr is piped");
     let mut tail = std::collections::VecDeque::with_capacity(TAIL_BYTES);
-    let completed = async { tokio::try_join!(child.wait(), drain(&mut stderr, &mut tail)) };
+    let completed =
+        async { tokio::try_join!(child.wait(), drain(&mut stderr, &mut tail, &mut on_stderr)) };
     let outcome = tokio::select! {
         biased;
         result = completed => Some(result),
         _ = cancel => None,
         _ = time::sleep(timeout) => {
-            stop(&mut tree, &mut child, &mut stderr, &mut tail).await?;
+            stop(&mut tree, &mut child, &mut stderr, &mut tail, &mut on_stderr).await?;
             return Err(ProcessError::Timeout { timeout, stderr_tail: render(tail) });
         }
     };
@@ -86,11 +95,25 @@ pub async fn run_process_with_watchdog(
             }
         }
         Some(Err(error)) => {
-            stop(&mut tree, &mut child, &mut stderr, &mut tail).await?;
+            stop(
+                &mut tree,
+                &mut child,
+                &mut stderr,
+                &mut tail,
+                &mut on_stderr,
+            )
+            .await?;
             Err(error.into())
         }
         None => {
-            stop(&mut tree, &mut child, &mut stderr, &mut tail).await?;
+            stop(
+                &mut tree,
+                &mut child,
+                &mut stderr,
+                &mut tail,
+                &mut on_stderr,
+            )
+            .await?;
             Err(ProcessError::Cancelled {
                 stderr_tail: render(tail),
             })
@@ -103,6 +126,7 @@ async fn stop(
     child: &mut tokio::process::Child,
     stderr: &mut ChildStderr,
     tail: &mut std::collections::VecDeque<u8>,
+    on_stderr: &mut impl FnMut(&[u8]),
 ) -> io::Result<()> {
     let killed = tree.terminate();
     if killed.is_err() {
@@ -110,13 +134,14 @@ async fn stop(
     }
     child.wait().await?;
     // A descendant can hold the pipe briefly while the OS tears down the group.
-    let _ = time::timeout(Duration::from_secs(1), drain(stderr, tail)).await;
+    let _ = time::timeout(Duration::from_secs(1), drain(stderr, tail, on_stderr)).await;
     killed
 }
 
 async fn drain(
     stderr: &mut ChildStderr,
     tail: &mut std::collections::VecDeque<u8>,
+    on_stderr: &mut impl FnMut(&[u8]),
 ) -> io::Result<()> {
     let mut chunk = [0; 4096];
     loop {
@@ -127,6 +152,7 @@ async fn drain(
         let excess = (tail.len() + n).saturating_sub(TAIL_BYTES);
         tail.drain(..excess);
         tail.extend(&chunk[..n]);
+        on_stderr(&chunk[..n]);
     }
 }
 

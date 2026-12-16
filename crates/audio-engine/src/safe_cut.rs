@@ -1,10 +1,10 @@
 //! Refine internal EDL cuts against Russian audio and embedded subtitle cues.
 
-use std::{collections::BTreeMap, io, path::Path};
+use std::{collections::BTreeMap, io, path::{Path, PathBuf}, sync::Arc};
 
 use core_types::{Edl, EdlSegment, EdlSegmentKind};
 use serde::{Deserialize, Serialize};
-use tokio::{fs, process::Command};
+use tokio::fs;
 
 use crate::{CalibrationError, CalibrationOptions, media, signal::SAMPLE_RATE};
 
@@ -14,6 +14,18 @@ const SEARCH_MS: i64 = 400;
 const HOP_MS: i64 = 10;
 const SHOULDER_MS: i64 = 50;
 const SILENCE_RMS: f64 = 0.025;
+pub(crate) const SINGLE_TRACK_PAUSE_RMS: f64 = 0.042;
+pub(crate) const SINGLE_TRACK_RELAXED_PAUSE_RMS: f64 = 0.065;
+pub(crate) const MAX_OVERHANG_SEARCH_MS: i64 = 1_200;
+const AUTO_STRETCH_MIN: f64 = 1.04;
+const DEFAULT_AUTO_STRETCH_MAX: f64 = 1.13;
+const LCUT_MIN_MS: u64 = 100;
+const DEFAULT_LCUT_MAX_MS: u64 = 450;
+pub(crate) const MAX_OVERLAP_MS: u64 = 650;
+const OVERLAP_MIN_MS: u64 = 60;
+const MIN_REMAINING_CLIP_MS: u64 = 100;
+const MILD_STRETCH_MIN: f64 = 1.05;
+pub(crate) const JP_QUIET_SPEECH_RMS: f64 = 0.035;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct CutAssessment {
@@ -77,19 +89,36 @@ pub async fn refine_cuts(
     one_pace: &Path,
     options: &CalibrationOptions,
 ) -> Result<(Edl, SafeCutReport), CalibrationError> {
+    refine_cuts_with_fixed_boundaries(edl, one_pace, options, &Default::default()).await
+}
+
+/// Assess manual cuts at their exact EDL boundaries without snapping them.
+/// Each fixed index identifies the segment immediately before the cut.
+pub async fn refine_cuts_with_fixed_boundaries(
+    edl: &Edl,
+    one_pace: &Path,
+    options: &CalibrationOptions,
+    fixed: &std::collections::BTreeSet<usize>,
+) -> Result<(Edl, SafeCutReport), CalibrationError> {
     validate(edl)?;
     let mut refined = edl.clone();
     let mut cuts = Vec::new();
     let mut donors = BTreeMap::new();
     let mut cues = None;
+    let mut reference_audio: Option<(f64, u32)> = None;
 
-    for (index, pair) in edl.segments.windows(2).enumerate() {
-        let cut = pair[0].dst_end_ms;
-        if cut != pair[1].dst_start_ms {
+    for index in 0..refined.segments.len().saturating_sub(1) {
+        let left_snap = refined.segments[index].clone();
+        let right_snap = refined.segments[index + 1].clone();
+        if left_snap.track != right_snap.track && left_snap.dst_end_ms > right_snap.dst_start_ms {
             continue;
         }
-        let outgoing = DonorEdge::new(&pair[0], cut);
-        let incoming = DonorEdge::new(&pair[1], cut);
+        let cut = left_snap.dst_end_ms;
+        if cut != right_snap.dst_start_ms {
+            continue;
+        }
+        let outgoing = DonorEdge::new(&left_snap, cut);
+        let incoming = DonorEdge::new(&right_snap, cut);
         if outgoing.is_none() && incoming.is_none() {
             continue;
         }
@@ -99,14 +128,73 @@ pub async fn refine_cuts(
 
         let before = load_side(outgoing, &mut donors, options).await?;
         let after = load_side(incoming, &mut donors, options).await?;
+        let single_track = before.as_ref().is_some_and(|side| side.2);
+        let single_track_after = after.as_ref().is_some_and(|side| side.2);
+        let min_right_start = track_end_before(&refined.segments[..index], right_snap.track);
+        let alt_track = 1_u8.saturating_sub(left_snap.track);
+        let alt_next_start = refined.segments[index + 2..]
+            .iter()
+            .filter(|seg| seg.track == alt_track)
+            .map(|seg| seg.dst_start_ms)
+            .min()
+            .unwrap_or(u64::MAX);
+        let alt_track_end = if right_snap.dst_end_ms <= alt_next_start {
+            track_end_before(&refined.segments[..index], alt_track)
+        } else {
+            u64::MAX
+        };
         let (left, right) = refined.segments.split_at_mut(index + 1);
-        let assessment = refine_boundary(
+        let snap = !fixed.contains(&index);
+        let mut assessment = refine_boundary_with_recovery_bounds(
             &mut left[index],
             &mut right[0],
             &before,
             &after,
             cues.as_deref().unwrap_or_default(),
+            snap,
+            single_track,
+            single_track_after,
+            None,
+            min_right_start,
+            alt_track_end,
+            DEFAULT_AUTO_STRETCH_MAX,
         );
+        if snap && assessment.issue.is_some() && left[index].l_cut_tail_ms == 0 {
+            if let Some(overhang_ms) = measure_speech_overhang(&before) {
+                let tail_window = overhang_ms.clamp(LCUT_MIN_MS, DEFAULT_LCUT_MAX_MS);
+                if reference_audio.is_none() {
+                    if let Ok(ref_media) = media::probe(one_pace, options).await
+                        && let Ok(stream) =
+                            ref_media.reference(one_pace, options.reference_japanese_stream)
+                    {
+                        reference_audio = Some((ref_media.origin_ms, stream));
+                    }
+                }
+                let jp_speech_rms = match reference_audio {
+                    Some((origin, stream)) => media::speech_band_rms(
+                        one_pace,
+                        origin,
+                        stream,
+                        cut as f64,
+                        tail_window as f64,
+                        options,
+                    )
+                    .await
+                    .ok()
+                    .flatten(),
+                    None => None,
+                };
+                if apply_speech_recovery(
+                    &mut left[index],
+                    overhang_ms,
+                    &before,
+                    single_track,
+                    jp_speech_rms,
+                ) {
+                    assessment.issue = None;
+                }
+            }
+        }
         cuts.push(assessment);
     }
 
@@ -115,28 +203,14 @@ pub async fn refine_cuts(
 }
 
 pub(super) fn validate(edl: &Edl) -> Result<(), CalibrationError> {
-    let mut previous_end = 0;
-    for segment in &edl.segments {
-        if segment.dst_start_ms < previous_end || segment.dst_start_ms >= segment.dst_end_ms {
-            return Err(CalibrationError::InvalidEdl);
-        }
-        if let EdlSegmentKind::Match {
-            src_start_ms,
-            src_end_ms,
-            ..
-        } = &segment.kind
-        {
-            if src_start_ms >= src_end_ms {
-                return Err(CalibrationError::InvalidEdl);
-            }
-        }
-        previous_end = segment.dst_end_ms;
+    if edl.first_invalid_segment().is_some() {
+        return Err(CalibrationError::InvalidEdl);
     }
     Ok(())
 }
 
 #[derive(Clone, Copy)]
-struct DonorEdge<'a> {
+pub(crate) struct DonorEdge<'a> {
     path: &'a Path,
     nominal_ms: u64,
     manual_ms: i64,
@@ -144,7 +218,7 @@ struct DonorEdge<'a> {
 }
 
 impl<'a> DonorEdge<'a> {
-    fn new(segment: &'a EdlSegment, cut: u64) -> Option<Self> {
+    pub(crate) fn new(segment: &'a EdlSegment, cut: u64) -> Option<Self> {
         let EdlSegmentKind::Match {
             donor_file,
             src_start_ms,
@@ -155,6 +229,9 @@ impl<'a> DonorEdge<'a> {
         else {
             return None;
         };
+        let natural_pace =
+            (src_end_ms - src_start_ms) as f64 / (segment.dst_end_ms - segment.dst_start_ms) as f64;
+        let tempo = segment.clamped_tempo_factor();
         Some(Self {
             path: donor_file,
             nominal_ms: if cut == segment.dst_start_ms {
@@ -163,8 +240,11 @@ impl<'a> DonorEdge<'a> {
                 *src_end_ms
             },
             manual_ms: manual_offset_ms.unwrap_or_default(),
-            pace: (src_end_ms - src_start_ms) as f64
-                / (segment.dst_end_ms - segment.dst_start_ms) as f64,
+            pace: if (tempo - 1.0).abs() > 1e-9 {
+                tempo
+            } else {
+                natural_pace
+            },
         })
     }
 
@@ -173,85 +253,63 @@ impl<'a> DonorEdge<'a> {
             .checked_add_signed((delta_ms as f64 * self.pace).round() as i64)
     }
 
-    fn effective_at(self, delta_ms: i64) -> Option<u64> {
+    pub(crate) fn effective_at(self, delta_ms: i64) -> Option<u64> {
         self.nominal_at(delta_ms)?
             .checked_add_signed(self.manual_ms)
     }
 }
 
-struct AudioWindow {
-    start_ms: u64,
-    samples: Vec<i16>,
+pub(crate) struct AudioWindow {
+    pub start_ms: u64,
+    pub power: Arc<Vec<f64>>,
 }
 
 impl AudioWindow {
-    fn rms(&self, start_ms: u64, duration_ms: u64) -> Option<f64> {
-        let samples_per_ms = u64::try_from(SAMPLE_RATE).ok()? / 1_000;
-        let start = usize::try_from(
-            start_ms
-                .checked_sub(self.start_ms)?
-                .checked_mul(samples_per_ms)?,
-        )
-        .ok()?;
-        let length = usize::try_from(duration_ms * samples_per_ms).ok()?;
-        let samples = self.samples.get(start..start.checked_add(length)?)?;
-        let power: f64 = samples
-            .iter()
-            .map(|sample| (f64::from(*sample) / 32768.0).powi(2))
-            .sum();
-        Some((power / length as f64).sqrt())
+    pub(crate) fn rms(&self, start_ms: u64, duration_ms: u64) -> Option<f64> {
+        let start = usize::try_from(start_ms.checked_sub(self.start_ms)?).ok()?;
+        let length = usize::try_from(duration_ms).ok()?;
+        let power = self.power.get(start.checked_add(length)?)? - self.power.get(start)?;
+        Some((power.max(0.0) / length as f64).sqrt())
     }
 }
 
-type AudioSide<'a> = Option<(DonorEdge<'a>, AudioWindow)>;
+pub(crate) type AudioSide<'a> = Option<(DonorEdge<'a>, AudioWindow, bool)>;
+
+pub(crate) async fn load_donor_power(
+    path: &Path,
+    options: &CalibrationOptions,
+) -> Result<(Arc<Vec<f64>>, bool), CalibrationError> {
+    let media = media::probe(path, options).await?;
+    let explicit = options.donor_streams.get(path).copied().unwrap_or_default();
+    let (_, stream) = media.donor(path, explicit)?;
+    let single_track = media.has_single_audio_track();
+    let pcm = media::decoded_pcm(path, stream, SAMPLE_RATE as u32, media.origin_ms, options).await?;
+    let power = tokio::task::spawn_blocking(move || Arc::new(pcm.millisecond_power()))
+        .await
+        .map_err(std::io::Error::other)?;
+    Ok((power, single_track))
+}
 
 async fn load_side<'a>(
     edge: Option<DonorEdge<'a>>,
-    donors: &mut BTreeMap<&'a Path, (f64, u32)>,
+    donors: &mut BTreeMap<PathBuf, (Arc<Vec<f64>>, bool)>,
     options: &CalibrationOptions,
 ) -> Result<AudioSide<'a>, CalibrationError> {
     let Some(edge) = edge else { return Ok(None) };
-    let center = i128::from(edge.nominal_ms) + i128::from(edge.manual_ms);
-    let radius = (SEARCH_MS as f64 * edge.pace).ceil() as i128 + i128::from(SHOULDER_MS) + 1;
-    let start = (center - radius).max(0);
-    let end = center + radius;
-    let mut window = AudioWindow {
-        start_ms: 0,
-        samples: Vec::new(),
+    let (power, single_track) = match donors.get(edge.path) {
+        Some(cached) => cached.clone(),
+        None => {
+            let loaded = load_donor_power(edge.path, options).await?;
+            donors.insert(edge.path.to_path_buf(), loaded.clone());
+            loaded
+        }
     };
-    if end > start {
-        window.start_ms = u64::try_from(start).map_err(|_| CalibrationError::InvalidEdl)?;
-        let (origin, stream) = match donors.get(edge.path) {
-            Some(track) => *track,
-            None => {
-                let media = media::probe(edge.path, options).await?;
-                let explicit = options
-                    .donor_streams
-                    .get(edge.path)
-                    .copied()
-                    .unwrap_or_default();
-                let (_, stream) = media.donor(edge.path, explicit)?;
-                let track = (media.origin_ms, stream);
-                donors.insert(edge.path, track);
-                track
-            }
-        };
-        window.samples = media::decode(
-            edge.path,
-            origin,
-            stream,
-            start as f64,
-            (end - start) as f64,
-            options,
-        )
-        .await?;
-    }
-    Ok(Some((edge, window)))
+    Ok(Some((edge, AudioWindow { start_ms: 0, power }, single_track)))
 }
 
 /// RMS is measured in donor milliseconds at the effective (offset-adjusted) edge.
 fn rms(side: &AudioSide<'_>, delta: i64, start: i64, duration: i64) -> Option<f64> {
-    let Some((edge, pcm)) = side else {
+    let Some((edge, pcm, _)) = side else {
         return Some(0.0);
     };
     let position = edge.effective_at(delta)?.checked_add_signed(start)?;
@@ -259,34 +317,410 @@ fn rms(side: &AudioSide<'_>, delta: i64, start: i64, duration: i64) -> Option<f6
 }
 
 fn quiet(before: &AudioSide<'_>, after: &AudioSide<'_>, delta: i64) -> bool {
-    (0..SHOULDER_MS).step_by(HOP_MS as usize).all(|hop| {
-        rms(before, delta, -SHOULDER_MS + hop, HOP_MS).is_some_and(|level| level <= SILENCE_RMS)
-            && rms(after, delta, hop, HOP_MS).is_some_and(|level| level <= SILENCE_RMS)
-    })
+    let half = SHOULDER_MS / 2;
+    let before_floor = if before.as_ref().is_some_and(|side| side.2) {
+        SINGLE_TRACK_PAUSE_RMS
+    } else {
+        SILENCE_RMS
+    };
+    let after_floor = if after.as_ref().is_some_and(|side| side.2) {
+        SINGLE_TRACK_PAUSE_RMS
+    } else {
+        SILENCE_RMS
+    };
+    rms(before, delta, -SHOULDER_MS, SHOULDER_MS).is_some_and(|level| level <= before_floor)
+        && rms(before, delta, -half, half).is_some_and(|level| level <= before_floor)
+        && rms(after, delta, 0, SHOULDER_MS).is_some_and(|level| level <= after_floor)
+        && rms(after, delta, 0, half).is_some_and(|level| level <= after_floor)
 }
 
 fn source_edge(side: &AudioSide<'_>, delta: i64) -> Option<u64> {
     side.as_ref()?.0.nominal_at(delta)
 }
 
+pub(crate) fn measure_speech_overhang(before: &AudioSide<'_>) -> Option<u64> {
+    let pre = rms(before, 0, -SHOULDER_MS, SHOULDER_MS)?;
+    if pre <= SILENCE_RMS {
+        return None;
+    }
+    for offset in (HOP_MS..=MAX_OVERHANG_SEARCH_MS).step_by(HOP_MS as usize) {
+        if rms(before, offset, 0, SHOULDER_MS).is_some_and(|level| level <= SILENCE_RMS) {
+            return Some(offset as u64);
+        }
+    }
+    if before.as_ref().is_some_and(|side| side.2) && pre >= 0.08 {
+        let ceiling = if pre >= 0.12 {
+            SINGLE_TRACK_RELAXED_PAUSE_RMS
+        } else {
+            SINGLE_TRACK_PAUSE_RMS
+        };
+        let floor = (pre * 0.40).clamp(SILENCE_RMS, ceiling);
+        for offset in (HOP_MS..=MAX_OVERHANG_SEARCH_MS).step_by(HOP_MS as usize) {
+            if rms(before, offset, 0, SHOULDER_MS).is_some_and(|level| level <= floor) {
+                return Some(offset as u64);
+            }
+        }
+    }
+    None
+}
+
+fn track_end_before(segments: &[EdlSegment], track: u8) -> u64 {
+    segments
+        .iter()
+        .filter(|seg| seg.track == track)
+        .map(|seg| seg.dst_end_ms)
+        .max()
+        .unwrap_or(0)
+}
+
+pub(crate) fn asymmetric_overlap_fades(overlap_ms: u64) -> (u64, u64) {
+    let clamped = overlap_ms.max(1);
+    let fade_out_ms = (clamped * 2 / 3).clamp(60, 240).min(clamped);
+    let fade_in_ms = (clamped / 3).clamp(25, 80).min(clamped);
+    (fade_out_ms, fade_in_ms)
+}
+
+pub(crate) fn measure_speech_onset_lead(after: &AudioSide<'_>, single_track: bool) -> Option<u64> {
+    let post = rms(after, 0, 0, SHOULDER_MS)?;
+    if post <= SILENCE_RMS {
+        return None;
+    }
+    for offset in (HOP_MS..=MAX_OVERLAP_MS as i64).step_by(HOP_MS as usize) {
+        if rms(after, -offset, -SHOULDER_MS, SHOULDER_MS).is_some_and(|level| level <= SILENCE_RMS) {
+            return Some(offset as u64);
+        }
+    }
+    if single_track && post >= 0.08 {
+        let floor = (post * 0.45).clamp(SILENCE_RMS, SINGLE_TRACK_PAUSE_RMS);
+        for offset in (HOP_MS..=MAX_OVERLAP_MS as i64).step_by(HOP_MS as usize) {
+            if rms(after, -offset, -SHOULDER_MS, SHOULDER_MS).is_some_and(|level| level <= floor) {
+                return Some(offset as u64);
+            }
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_cross_track_overlap(
+    left: &mut EdlSegment,
+    right: &mut EdlSegment,
+    overhang_ms: Option<u64>,
+    before: &AudioSide<'_>,
+    after: &AudioSide<'_>,
+    single_track_left: bool,
+    single_track_after: bool,
+    max_auto_stretch: f64,
+    alt_track_end: u64,
+) -> bool {
+    if !matches!(left.kind, EdlSegmentKind::Match { .. })
+        || !matches!(right.kind, EdlSegmentKind::Match { .. })
+        || left.dst_end_ms != right.dst_start_ms
+    {
+        return false;
+    }
+    let alt_track = 1_u8.saturating_sub(left.track);
+    let left_dur = left.dst_end_ms.saturating_sub(left.dst_start_ms);
+    let right_dur = right.dst_end_ms.saturating_sub(right.dst_start_ms);
+
+    if let Some(oh) = overhang_ms
+        && let Some((edge_left, _, _)) = before
+        && alt_track_end <= right.dst_start_ms
+    {
+        let max_overlap = MAX_OVERLAP_MS.min(right_dur.saturating_sub(MIN_REMAINING_CLIP_MS));
+        if max_overlap >= OVERLAP_MIN_MS && oh >= OVERLAP_MIN_MS {
+            if oh <= max_overlap {
+                if let Some(new_src_end) = edge_left.nominal_at(oh as i64) {
+                    left.dst_end_ms += oh;
+                    if let EdlSegmentKind::Match { src_end_ms, .. } = &mut left.kind {
+                        *src_end_ms = new_src_end;
+                    }
+                    let (fade_out, fade_in) = asymmetric_overlap_fades(oh);
+                    left.fade_out_ms = left.fade_out_ms.max(fade_out);
+                    right.track = alt_track;
+                    right.fade_in_ms = right.fade_in_ms.max(fade_in);
+                    if single_track_left && left.track == 1 {
+                        left.isolate_vocals = true;
+                    }
+                    return true;
+                }
+            } else if left_dur > 0 {
+                let max_stretch = max_auto_stretch.clamp(AUTO_STRETCH_MIN, core_types::MAX_SEGMENT_TEMPO);
+                let stretch = ((left_dur + oh - max_overlap) as f64 / left_dur as f64)
+                    .clamp(1.002, max_stretch);
+                let absorbed = ((stretch - 1.0) * left_dur as f64).round() as u64;
+                let tail = oh.saturating_sub(absorbed);
+                if (OVERLAP_MIN_MS..=max_overlap).contains(&tail)
+                    && let Some(new_src_end) = edge_left.nominal_at((absorbed + tail) as i64)
+                {
+                    left.tempo_factor = core_types::clamp_segment_tempo(stretch);
+                    left.dst_end_ms += tail;
+                    if let EdlSegmentKind::Match { src_end_ms, .. } = &mut left.kind {
+                        *src_end_ms = new_src_end;
+                    }
+                    let (fade_out, fade_in) = asymmetric_overlap_fades(tail);
+                    left.fade_out_ms = left.fade_out_ms.max(fade_out);
+                    right.track = alt_track;
+                    right.fade_in_ms = right.fade_in_ms.max(fade_in);
+                    if single_track_left {
+                        left.isolate_vocals = true;
+                    }
+                    return true;
+                }
+            }
+        }
+    }
+
+    if let Some((edge_right, _, _)) = after
+        && let Some(lead_ms) = measure_speech_onset_lead(after, single_track_after)
+        && lead_ms >= OVERLAP_MIN_MS
+        && lead_ms < left_dur.saturating_sub(MIN_REMAINING_CLIP_MS)
+        && let Some(new_dst_start) = right.dst_start_ms.checked_sub(lead_ms)
+        && alt_track_end <= new_dst_start
+        && let Some(new_src_start) = edge_right.nominal_at(-(lead_ms as i64))
+    {
+        right.dst_start_ms = new_dst_start;
+        if let EdlSegmentKind::Match { src_start_ms, .. } = &mut right.kind {
+            *src_start_ms = new_src_start;
+        }
+        let (fade_out, fade_in) = asymmetric_overlap_fades(lead_ms);
+        left.fade_out_ms = left.fade_out_ms.max(fade_out);
+        right.track = alt_track;
+        right.fade_in_ms = right.fade_in_ms.max(fade_in);
+        return true;
+    }
+
+    false
+}
+
+pub(crate) fn apply_speech_recovery(
+    left: &mut EdlSegment,
+    overhang_ms: u64,
+    before: &AudioSide<'_>,
+    single_track: bool,
+    jp_speech_rms: Option<f64>,
+) -> bool {
+    apply_speech_recovery_with_limits(
+        left,
+        overhang_ms,
+        before,
+        single_track,
+        jp_speech_rms,
+        DEFAULT_AUTO_STRETCH_MAX,
+        DEFAULT_LCUT_MAX_MS,
+    )
+}
+
+pub(crate) fn apply_speech_recovery_with_limits(
+    left: &mut EdlSegment,
+    overhang_ms: u64,
+    before: &AudioSide<'_>,
+    single_track: bool,
+    jp_speech_rms: Option<f64>,
+    max_auto_stretch: f64,
+    max_l_cut_ms: u64,
+) -> bool {
+    let Some((edge, _, _)) = before else {
+        return false;
+    };
+    let left_dur = left.dst_end_ms.saturating_sub(left.dst_start_ms);
+    if left_dur == 0 || overhang_ms == 0 {
+        return false;
+    }
+    let Some(new_src_end) = edge.nominal_at(overhang_ms as i64) else {
+        return false;
+    };
+    let max_stretch = max_auto_stretch.clamp(AUTO_STRETCH_MIN, core_types::MAX_SEGMENT_TEMPO);
+    let required_tempo = (left_dur + overhang_ms) as f64 / left_dur as f64;
+    if (AUTO_STRETCH_MIN..=max_stretch).contains(&required_tempo) {
+        left.tempo_factor = core_types::clamp_segment_tempo(required_tempo);
+        if single_track {
+            left.isolate_vocals = true;
+        }
+        if let EdlSegmentKind::Match { src_end_ms, .. } = &mut left.kind {
+            *src_end_ms = new_src_end;
+        }
+        return true;
+    }
+
+    let pre_rms = rms(before, 0, -SHOULDER_MS, SHOULDER_MS).unwrap_or(0.0);
+    let quiet_jp = jp_speech_rms.is_some_and(|level| {
+        level <= JP_QUIET_SPEECH_RMS || (pre_rms >= 0.12 && level <= 0.055)
+    });
+    if quiet_jp && max_l_cut_ms >= LCUT_MIN_MS && (LCUT_MIN_MS..=max_l_cut_ms).contains(&overhang_ms)
+    {
+        left.l_cut_tail_ms = overhang_ms;
+        left.isolate_vocals = true;
+        return true;
+    }
+
+    // Tiny (<4%) tails or non-quiet-JP short overhangs can absorb cleanly with mild stretch.
+    if (1.0005..AUTO_STRETCH_MIN).contains(&required_tempo) {
+        left.tempo_factor = core_types::clamp_segment_tempo(required_tempo);
+        if single_track {
+            left.isolate_vocals = true;
+        }
+        if let EdlSegmentKind::Match { src_end_ms, .. } = &mut left.kind {
+            *src_end_ms = new_src_end;
+        }
+        return true;
+    }
+
+    if !quiet_jp || max_l_cut_ms < LCUT_MIN_MS {
+        return false;
+    }
+
+    if overhang_ms > max_l_cut_ms {
+        let stretch = ((left_dur + overhang_ms - max_l_cut_ms) as f64 / left_dur as f64)
+            .clamp(MILD_STRETCH_MIN, max_stretch);
+        let absorbed = ((stretch - 1.0) * left_dur as f64).round() as u64;
+        let tail = overhang_ms.saturating_sub(absorbed).min(max_l_cut_ms);
+        if tail >= LCUT_MIN_MS {
+            left.tempo_factor = core_types::clamp_segment_tempo(stretch);
+            left.l_cut_tail_ms = tail;
+            left.isolate_vocals = true;
+            if overhang_ms > absorbed.saturating_add(max_l_cut_ms) {
+                left.fade_out_ms = left.fade_out_ms.max(160);
+            }
+            if let EdlSegmentKind::Match { src_end_ms, .. } = &mut left.kind
+                && let Some(stretched_end) = edge.nominal_at(absorbed as i64)
+            {
+                *src_end_ms = stretched_end;
+            }
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
 fn refine_boundary(
     left: &mut EdlSegment,
     right: &mut EdlSegment,
     before: &AudioSide<'_>,
     after: &AudioSide<'_>,
     cues: &[SubtitleCue],
+    snap: bool,
+) -> CutAssessment {
+    refine_boundary_with_recovery(left, right, before, after, cues, snap, false, None)
+}
+
+#[cfg(test)]
+fn refine_boundary_with_recovery(
+    left: &mut EdlSegment,
+    right: &mut EdlSegment,
+    before: &AudioSide<'_>,
+    after: &AudioSide<'_>,
+    cues: &[SubtitleCue],
+    snap: bool,
+    single_track: bool,
+    jp_speech_rms: Option<f64>,
+) -> CutAssessment {
+    let single_track_after = after.as_ref().is_some_and(|side| side.2);
+    refine_boundary_with_recovery_bounds(
+        left,
+        right,
+        before,
+        after,
+        cues,
+        snap,
+        single_track,
+        single_track_after,
+        jp_speech_rms,
+        0,
+        0,
+        DEFAULT_AUTO_STRETCH_MAX,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn refine_boundary_with_recovery_bounds(
+    left: &mut EdlSegment,
+    right: &mut EdlSegment,
+    before: &AudioSide<'_>,
+    after: &AudioSide<'_>,
+    cues: &[SubtitleCue],
+    snap: bool,
+    single_track: bool,
+    single_track_after: bool,
+    jp_speech_rms: Option<f64>,
+    min_right_start: u64,
+    alt_track_end: u64,
+    max_auto_stretch: f64,
 ) -> CutAssessment {
     let cut = left.dst_end_ms;
+    let post_phrase_floor = if single_track {
+        SINGLE_TRACK_RELAXED_PAUSE_RMS
+    } else {
+        SILENCE_RMS
+    };
+    let after_floor = if single_track_after {
+        SINGLE_TRACK_PAUSE_RMS
+    } else {
+        SILENCE_RMS
+    };
+    let isolated_stretch_pause = left.isolate_vocals
+        && left.tempo_factor >= 1.0005
+        && rms(before, 0, 0, SHOULDER_MS).is_some_and(|level| level <= post_phrase_floor)
+        && rms(after, 0, 0, SHOULDER_MS).is_some_and(|level| level <= after_floor);
+    // Splits inserted solely to isolate a phrase-level tempo tail have zero source jump.
+    let tempo_split = (left.clamped_tempo_factor() - right.clamped_tempo_factor()).abs() > 1e-4;
+    let contiguous_donor_split = tempo_split
+        && left.track == right.track
+        && left.dst_end_ms == right.dst_start_ms
+        && matches!(
+            (&left.kind, &right.kind),
+            (
+                EdlSegmentKind::Match {
+                    donor_file: ld,
+                    src_end_ms: l_end,
+                    manual_offset_ms: lm,
+                    ..
+                },
+                EdlSegmentKind::Match {
+                    donor_file: rd,
+                    src_start_ms: r_start,
+                    manual_offset_ms: rm,
+                    ..
+                },
+            ) if ld == rd && lm == rm && l_end.abs_diff(*r_start) <= 2
+        );
+    let faded_isolated_gap_tail = left.isolate_vocals
+        && left.fade_out_ms >= 120
+        && matches!(right.kind, EdlSegmentKind::Gap);
+    let faded_single_track_gap_entry = single_track_after
+        && matches!(left.kind, EdlSegmentKind::Gap)
+        && right.fade_in_ms >= 40
+        && rms(after, 0, 0, SHOULDER_MS)
+            .is_some_and(|level| level <= SINGLE_TRACK_RELAXED_PAUSE_RMS);
+    if left.l_cut_tail_ms > 0
+        || isolated_stretch_pause
+        || contiguous_donor_split
+        || faded_isolated_gap_tail
+        || faded_single_track_gap_entry
+    {
+        return CutAssessment {
+            original_ms: cut,
+            refined_ms: cut,
+            pre_rms_50ms: rms(before, 0, -SHOULDER_MS, SHOULDER_MS),
+            post_rms_50ms: rms(after, 0, 0, SHOULDER_MS),
+            issue: None,
+        };
+    }
     let mut subtitle_free = false;
     let mut blocked_pause = false;
     let mut chosen = None;
-    let shifts = std::iter::once(0)
-        .chain((1..=SEARCH_MS / HOP_MS).flat_map(|hop| [-hop * HOP_MS, hop * HOP_MS]));
+    let search_hops = if snap { SEARCH_MS / HOP_MS } else { 0 };
+    let shifts =
+        std::iter::once(0).chain((1..=search_hops).flat_map(|hop| [-hop * HOP_MS, hop * HOP_MS]));
     for delta in shifts {
         let Some(candidate) = cut.checked_add_signed(delta) else {
             continue;
         };
-        if candidate <= left.dst_start_ms || candidate >= right.dst_end_ms {
+        if candidate <= left.dst_start_ms
+            || candidate >= right.dst_end_ms
+            || candidate < min_right_start
+        {
             continue;
         }
         if let EdlSegmentKind::Match { src_start_ms, .. } = &left.kind {
@@ -320,19 +754,75 @@ fn refine_boundary(
         }
     }
     let (refined_ms, delta) = chosen.unwrap_or((cut, 0));
+    let mut issue = chosen.is_none().then_some(CutIssue {
+        code: CutIssueCode::RiskyCut,
+        reason: if blocked_pause || !subtitle_free {
+            RiskReason::SubtitleCollision
+        } else {
+            RiskReason::SpeechEnergyAtCut
+        },
+    });
+    if snap && issue.is_some() {
+        let overhang_ms = measure_speech_overhang(before);
+        let both_match = matches!(left.kind, EdlSegmentKind::Match { .. })
+            && matches!(right.kind, EdlSegmentKind::Match { .. });
+        let incoming_active =
+            rms(after, 0, 0, SHOULDER_MS).is_some_and(|level| level > SILENCE_RMS);
+        let left_dur = left.dst_end_ms.saturating_sub(left.dst_start_ms);
+        let stretch_fits = overhang_ms.is_some_and(|oh| {
+            left_dur > 0 && {
+                let req = (left_dur + oh) as f64 / left_dur as f64;
+                (AUTO_STRETCH_MIN..=max_auto_stretch).contains(&req)
+            }
+        });
+        if both_match
+            && (incoming_active && overhang_ms.is_some_and(|oh| oh >= 120) || !stretch_fits)
+            && apply_cross_track_overlap(
+                left,
+                right,
+                overhang_ms,
+                before,
+                after,
+                single_track,
+                single_track_after,
+                max_auto_stretch,
+                alt_track_end,
+            )
+        {
+            issue = None;
+        } else if let Some(overhang_ms) = overhang_ms
+            && apply_speech_recovery(left, overhang_ms, before, single_track, jp_speech_rms)
+        {
+            issue = None;
+        } else if both_match
+            && apply_cross_track_overlap(
+                left,
+                right,
+                overhang_ms,
+                before,
+                after,
+                single_track,
+                single_track_after,
+                max_auto_stretch,
+                alt_track_end,
+            )
+        {
+            issue = None;
+        } else if single_track_after
+            && matches!(left.kind, EdlSegmentKind::Gap)
+            && rms(after, delta, 0, SHOULDER_MS)
+                .is_some_and(|level| level <= SINGLE_TRACK_RELAXED_PAUSE_RMS)
+        {
+            right.fade_in_ms = right.fade_in_ms.max(60);
+            issue = None;
+        }
+    }
     CutAssessment {
         original_ms: cut,
         refined_ms,
         pre_rms_50ms: rms(before, delta, -SHOULDER_MS, SHOULDER_MS),
         post_rms_50ms: rms(after, delta, 0, SHOULDER_MS),
-        issue: chosen.is_none().then_some(CutIssue {
-            code: CutIssueCode::RiskyCut,
-            reason: if blocked_pause || !subtitle_free {
-                RiskReason::SubtitleCollision
-            } else {
-                RiskReason::SpeechEnergyAtCut
-            },
-        }),
+        issue,
     }
 }
 
@@ -371,7 +861,7 @@ async fn subtitle_cues(
     }
     // In Matroska, ASS/SSA and SubRip store each dialogue cue's start and
     // duration on its packet. Read those timestamps without remuxing or rounding ASS to centiseconds.
-    let mut command = Command::new(&options.ffprobe);
+    let mut command = media::tool_command(&options.ffprobe);
     command
         .args([
             "-v",
@@ -407,7 +897,11 @@ async fn subtitle_cues(
                     })
             };
             let start_ms = read_time(packet.pts_time)? * 1000.0 - media.origin_ms;
-            let end_ms = start_ms + read_time(packet.duration_time)? * 1000.0;
+            let duration_secs = match packet.duration_time {
+                Some(value) => read_time(Some(value))?,
+                None => 0.0,
+            };
+            let end_ms = start_ms + duration_secs * 1000.0;
             Ok(SubtitleCue {
                 start_ms: start_ms.round() as i64,
                 end_ms: end_ms.round() as i64,
@@ -423,10 +917,10 @@ mod tests {
     use super::*;
 
     fn matched(dst: Range<u64>, source_start: u64, manual: Option<i64>) -> EdlSegment {
-        EdlSegment {
-            dst_start_ms: dst.start,
-            dst_end_ms: dst.end,
-            kind: EdlSegmentKind::Match {
+        EdlSegment::new(
+            dst.start,
+            dst.end,
+            EdlSegmentKind::Match {
                 donor_file: "donor.mkv".into(),
                 src_start_ms: source_start,
                 src_end_ms: source_start + dst.end - dst.start,
@@ -434,7 +928,7 @@ mod tests {
                 confidence: 0.99,
                 avg_hamming: 1.0,
             },
-        }
+        )
     }
 
     fn audio<'a>(segment: &'a EdlSegment, start_ms: u64, pauses: &[Range<u64>]) -> AudioSide<'a> {
@@ -447,7 +941,29 @@ mod tests {
         }
         Some((
             DonorEdge::new(segment, 1_000).unwrap(),
-            AudioWindow { start_ms, samples },
+            AudioWindow {
+                start_ms,
+                power: Arc::new(
+                    std::iter::once(0.0)
+                        .chain(
+                            samples
+                                .chunks_exact(samples_per_ms)
+                                .map(|slice| {
+                                    slice
+                                        .iter()
+                                        .map(|sample| (f64::from(*sample) / 32768.0).powi(2))
+                                        .sum::<f64>()
+                                        / samples_per_ms as f64
+                                })
+                                .scan(0.0, |sum, power| {
+                                    *sum += power;
+                                    Some(*sum)
+                                }),
+                        )
+                        .collect(),
+                ),
+            },
+            false,
         ))
     }
 
@@ -462,7 +978,7 @@ mod tests {
             start_ms: 950,
             end_ms: 1_150,
         }];
-        let check = refine_boundary(&mut left, &mut right, &before, &after, &cues);
+        let check = refine_boundary(&mut left, &mut right, &before, &after, &cues, true);
         assert_eq!(check.refined_ms, 1_150);
         assert!(check.issue.is_none());
         assert_eq!(left, matched(0..1_150, 1_000, None));
@@ -476,7 +992,7 @@ mod tests {
         let before = audio(&original_left, 1_500, &[]);
         let after = audio(&original_right, 3_500, &[]);
         let (mut left, mut right) = (original_left.clone(), original_right.clone());
-        let check = refine_boundary(&mut left, &mut right, &before, &after, &[]);
+        let check = refine_boundary(&mut left, &mut right, &before, &after, &[], true);
         assert_eq!(check.refined_ms, 1_000);
         assert_eq!(check.pre_rms_50ms, Some(0.5));
         assert_eq!(check.post_rms_50ms, Some(0.5));
@@ -498,7 +1014,7 @@ mod tests {
             end_ms: 1_020,
         }];
         let (mut left, mut right) = (original_left.clone(), original_right.clone());
-        let check = refine_boundary(&mut left, &mut right, &before, &after, &cues);
+        let check = refine_boundary(&mut left, &mut right, &before, &after, &cues, true);
         assert_eq!(check.issue.unwrap().reason, RiskReason::SubtitleCollision);
         assert_eq!(check.pre_rms_50ms, Some(0.0));
         assert_eq!(check.post_rms_50ms, Some(0.0));
@@ -512,7 +1028,7 @@ mod tests {
         let before = audio(&original_left, 1_500, &[2_190..2_240]);
         let after = audio(&original_right, 3_400, &[3_940..3_990]);
         let (mut left, mut right) = (original_left.clone(), original_right.clone());
-        let check = refine_boundary(&mut left, &mut right, &before, &after, &[]);
+        let check = refine_boundary(&mut left, &mut right, &before, &after, &[], true);
         assert_eq!(check.refined_ms, 1_040);
         assert!(check.issue.is_none());
         assert_eq!(left, matched(0..1_040, 1_000, Some(200)));
@@ -523,17 +1039,16 @@ mod tests {
     fn gap_is_silent_and_pause_beyond_search_limit_is_ignored() {
         let original = matched(0..1_000, 1_000, None);
         let mut left = original.clone();
-        let mut right = EdlSegment {
-            dst_start_ms: 1_000,
-            dst_end_ms: 2_000,
-            kind: EdlSegmentKind::Gap,
-        };
+        let mut right = EdlSegment::new(1_000, 2_000, EdlSegmentKind::Gap);
         let beyond = audio(&original, 1_500, &[2_360..2_410]);
-        let check = refine_boundary(&mut left, &mut right, &beyond, &None, &[]);
+        let check = refine_boundary(&mut left, &mut right, &beyond, &None, &[], true);
         assert_eq!(check.issue.unwrap().reason, RiskReason::SpeechEnergyAtCut);
         assert_eq!(check.post_rms_50ms, Some(0.0));
         let at_limit = audio(&original, 1_500, &[2_350..2_400]);
-        let check = refine_boundary(&mut left, &mut right, &at_limit, &None, &[]);
+        let fixed = refine_boundary(&mut left, &mut right, &at_limit, &None, &[], false);
+        assert_eq!(fixed.refined_ms, fixed.original_ms);
+        assert!(fixed.issue.is_some());
+        let check = refine_boundary(&mut left, &mut right, &at_limit, &None, &[], true);
         assert_eq!(check.refined_ms, 1_400);
         assert_eq!(right.dst_start_ms, 1_400);
         assert!(check.issue.is_none());
@@ -551,6 +1066,7 @@ mod tests {
                 "[Script Info]\nScriptType: v4.00+\n\n[Events]\n",
                 "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
                 "Dialogue: 0,0:00:01.03,0:00:01.14,Default,,0,0,0,,Look, there!\n",
+                "Dialogue: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,,\n",
             ),
         )
         .await
@@ -559,7 +1075,7 @@ mod tests {
             .await
             .unwrap();
         let options = CalibrationOptions::default();
-        let mut command = Command::new(&options.ffmpeg);
+        let mut command = media::tool_command(&options.ffmpeg);
         command
             .args([
                 "-v",
@@ -624,5 +1140,218 @@ mod tests {
                 .unwrap();
         assert_eq!(refined.segments[1].dst_start_ms, 1_140);
         assert!(temp.path().join(SAFE_CUT_QA_FILE).is_file());
+    }
+
+    #[test]
+    fn auto_rate_stretch_fits_speech_overhang_and_isolates_single_track() {
+        let original_left = matched(0..1_000, 1_000, None);
+        let original_right = matched(1_000..2_000, 4_000, None);
+        let before = audio(&original_left, 1_500, &[2_090..2_200]);
+        let after = audio(&original_right, 3_500, &[]);
+        let (mut left, mut right) = (original_left.clone(), original_right.clone());
+        let cues = [SubtitleCue {
+            start_ms: 850,
+            end_ms: 1_200,
+        }];
+        let check =
+            refine_boundary_with_recovery(&mut left, &mut right, &before, &after, &cues, true, true, None);
+        assert!(check.issue.is_none());
+        assert_eq!(left.dst_end_ms, 1_000);
+        assert!(left.isolate_vocals);
+        assert!((left.tempo_factor - 1.09).abs() < 1e-6);
+        let EdlSegmentKind::Match { src_end_ms, .. } = left.kind else {
+            panic!("expected Match");
+        };
+        assert_eq!(src_end_ms, 2_090);
+    }
+
+    #[test]
+    fn auto_l_cut_triggers_only_when_jp_speech_after_cut_is_quiet() {
+        let original_left = matched(0..1_000, 1_000, None);
+        let original_right = EdlSegment::new(1_000, 2_000, EdlSegmentKind::Gap);
+        let before = audio(&original_left, 1_500, &[2_250..2_400]);
+        let cues = [SubtitleCue {
+            start_ms: 850,
+            end_ms: 1_600,
+        }];
+
+        let (mut loud_left, mut loud_right) = (original_left.clone(), original_right.clone());
+        let loud = refine_boundary_with_recovery(
+            &mut loud_left,
+            &mut loud_right,
+            &before,
+            &None,
+            &cues,
+            true,
+            true,
+            Some(0.12),
+        );
+        assert!(loud.issue.is_some());
+        assert_eq!(loud_left.l_cut_tail_ms, 0);
+
+        let (mut quiet_left, mut quiet_right) = (original_left.clone(), original_right);
+        let quiet = refine_boundary_with_recovery(
+            &mut quiet_left,
+            &mut quiet_right,
+            &before,
+            &None,
+            &cues,
+            true,
+            true,
+            Some(0.01),
+        );
+        assert!(quiet.issue.is_none());
+        assert_eq!(quiet_left.l_cut_tail_ms, 250);
+        assert!(quiet_left.isolate_vocals);
+        let _ = original_left;
+    }
+
+    #[test]
+    fn alternating_multitrack_overlap_routes_zero_one_zero_on_rapid_dialogue() {
+        let originals = vec![
+            matched(0..1_000, 1_000, None),
+            matched(1_000..2_000, 4_000, None),
+            matched(2_000..3_000, 7_000, None),
+            matched(3_000..4_000, 10_000, None),
+        ];
+        fn audio_at<'a>(
+            segment: &'a EdlSegment,
+            cut_ms: u64,
+            start_ms: u64,
+            pauses: &[Range<u64>],
+        ) -> AudioSide<'a> {
+            let side = audio(segment, start_ms, pauses).unwrap();
+            Some((DonorEdge::new(segment, cut_ms).unwrap(), side.1, side.2))
+        }
+        let b0 = audio_at(&originals[0], 1_000, 1_500, &[2_350..2_420]);
+        let a1 = audio_at(&originals[1], 1_000, 3_500, &[]);
+        let b1 = audio_at(&originals[1], 2_000, 4_500, &[5_280..5_350]);
+        let a2 = audio_at(&originals[2], 2_000, 6_500, &[]);
+        let b2 = audio_at(&originals[2], 3_000, 7_500, &[7_950..8_000]);
+        let a3 = audio_at(&originals[3], 3_000, 9_500, &[10_000..10_050]);
+
+        let mut segments = originals.clone();
+        let sides = [(b0, a1), (b1, a2), (b2, a3)];
+        for (index, (before, after)) in sides.iter().enumerate() {
+            let min_right_start = track_end_before(&segments[..index], segments[index + 1].track);
+            let alt_track = 1_u8.saturating_sub(segments[index].track);
+            let alt_track_end = track_end_before(&segments[..index], alt_track);
+            let (left, right) = segments.split_at_mut(index + 1);
+            let check = refine_boundary_with_recovery_bounds(
+                &mut left[index],
+                &mut right[0],
+                before,
+                after,
+                &[],
+                true,
+                false,
+                false,
+                None,
+                min_right_start,
+                alt_track_end,
+                DEFAULT_AUTO_STRETCH_MAX,
+            );
+            assert!(check.issue.is_none(), "boundary {index} failed: {check:?}");
+        }
+
+        assert_eq!(segments[0].track, 0);
+        assert_eq!(segments[0].dst_end_ms, 1_350);
+        assert_eq!(segments[1].track, 1);
+        assert_eq!(segments[1].dst_start_ms, 1_000);
+        assert_eq!(segments[1].dst_end_ms, 2_280);
+        assert_eq!(segments[2].track, 0);
+        assert_eq!(segments[2].dst_start_ms, 2_000);
+        assert_eq!(segments[3].track, 0);
+        assert!(segments[0].fade_out_ms > segments[1].fade_in_ms);
+        assert!(segments[1].fade_out_ms > segments[2].fade_in_ms);
+        validate(&Edl { segments }).unwrap();
+    }
+
+    #[test]
+    fn incoming_j_cut_overlap_routes_to_track_one_when_outgoing_is_active() {
+        let orig_left = matched(0..1_000, 1_000, None);
+        let orig_right = matched(1_000..2_000, 4_000, None);
+        let before = audio(&orig_left, 1_500, &[]);
+        let after = audio(&orig_right, 3_500, &[3_750..3_800]);
+        let (mut left, mut right) = (orig_left.clone(), orig_right.clone());
+        let check = refine_boundary_with_recovery_bounds(
+            &mut left,
+            &mut right,
+            &before,
+            &after,
+            &[],
+            true,
+            false,
+            false,
+            None,
+            0,
+            0,
+            DEFAULT_AUTO_STRETCH_MAX,
+        );
+        assert!(check.issue.is_none());
+        assert_eq!(left.track, 0);
+        assert_eq!(left.dst_end_ms, 1_000);
+        assert_eq!(right.track, 1);
+        assert_eq!(right.dst_start_ms, 800);
+        assert!(left.fade_out_ms > right.fade_in_ms);
+        validate(&Edl {
+            segments: vec![left, right],
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn single_track_relaxed_pause_gap_entry_softens_with_fade_in() {
+        let mut left = EdlSegment::new(0, 2_000, EdlSegmentKind::Gap);
+        let orig_right = matched(2_000..4_000, 10_000, None);
+        // Active pause slightly above 0.042 (e.g. 0.055 BGM floor across +-500ms), <= 0.065 relaxed threshold.
+        let power: Vec<f64> = std::iter::once(0.0)
+            .chain((0..15_000).map(|ms| if (9_000..12_000).contains(&ms) { 0.055 * 0.055 } else { 0.0 }))
+            .scan(0.0, |sum, p| {
+                *sum += p;
+                Some(*sum)
+            })
+            .collect();
+        let after = Some((
+            DonorEdge::new(&orig_right, orig_right.dst_start_ms).unwrap(),
+            AudioWindow {
+                start_ms: 0,
+                power: Arc::new(power),
+            },
+            true,
+        ));
+        let mut right = orig_right.clone();
+        let check = refine_boundary_with_recovery_bounds(
+            &mut left,
+            &mut right,
+            &None,
+            &after,
+            &[],
+            true,
+            false,
+            true,
+            None,
+            0,
+            0,
+            DEFAULT_AUTO_STRETCH_MAX,
+        );
+        assert!(check.issue.is_none(), "expected healed gap entry: {check:?}");
+        assert_eq!(right.fade_in_ms, 60);
+
+        let pass2 = refine_boundary_with_recovery_bounds(
+            &mut left,
+            &mut right,
+            &None,
+            &after,
+            &[],
+            false,
+            false,
+            true,
+            None,
+            0,
+            0,
+            DEFAULT_AUTO_STRETCH_MAX,
+        );
+        assert!(pass2.issue.is_none(), "expected pass2 to preserve faded gap entry: {pass2:?}");
     }
 }

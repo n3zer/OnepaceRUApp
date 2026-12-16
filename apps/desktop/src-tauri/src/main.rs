@@ -1,10 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod batch_arc;
 mod job_logs;
 mod log_tools;
 mod player;
 mod qa_reel;
 mod runner;
+mod settings;
 mod timeline;
 
 use std::{
@@ -18,7 +20,7 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use audio_engine::{
     OFFSET_QA_FILE,
-    assembly::{FINAL_MKV_FILE, TELEGRAM_MP4_FILE, latest_preview_slice, render_edl_preview_slice},
+    assembly::{FINAL_MKV_FILE, TELEGRAM_MP4_FILE, latest_preview_slice, render_edl_preview_slice_details},
     safe_cut::{CutAssessment, RiskReason, SAFE_CUT_EDL_FILE, SAFE_CUT_QA_FILE, SafeCutReport},
 };
 use core_types::{
@@ -46,6 +48,7 @@ const DEFAULT_CATALOG_URL: &str =
 struct Dashboard {
     root: PathBuf,
     repository: Repository,
+    settings: Arc<settings::SettingsManager>,
     catalog_sync: Arc<AsyncMutex<()>>,
     qa_edit: AsyncMutex<()>,
     pipeline: PipelineManager,
@@ -429,9 +432,21 @@ async fn preview_edl_edit(
             let dir = job_dir(&job)?.canonicalize()?;
             let _edit = state.qa_edit.lock().await;
             let normalized = normalize_edited_segments(segments);
-            let slice_path = render_edl_preview_slice(&dir, center_ms, 8_000, Some(normalized))
+            let preview_options = audio_engine::CalibrationOptions {
+                ffmpeg: settings::resolve_tool_executable("ffmpeg"),
+                ffprobe: settings::resolve_tool_executable("ffprobe"),
+                ..Default::default()
+            };
+            let slice = render_edl_preview_slice_details(
+                &dir,
+                center_ms,
+                8_000,
+                Some(normalized),
+                &preview_options,
+            )
                 .await
-                .context("Failed to render EDL preview snippet")?
+                .context("Failed to render EDL preview snippet")?;
+            let slice_path = slice.path
                 .canonicalize()
                 .context("Preview slice artifact is unavailable")?;
             ensure!(
@@ -453,14 +468,30 @@ async fn preview_edl_edit(
                 job_id,
                 path: slice_path,
                 center_ms,
-                window_ms: 8_000,
+                window_ms: slice.duration_ms,
+                preview_offset_ms: slice.offset_ms,
+                total_duration_ms: slice.total_duration_ms,
             };
+            write_json_atomic(&dir, &dir.join("preview_timeline.json"), &payload)?;
             let _ = app.emit_to("player", "player-preview-slice", &payload);
             let _ = app.emit_to("main", "player-preview-slice", &payload);
             Ok(payload)
         }
         .await,
     )
+}
+
+#[tauri::command]
+async fn get_preview_timeline(
+    job_id: String,
+    state: State<'_, Dashboard>,
+) -> BridgeResult<Option<timeline::PreviewSliceView>> {
+    bridge(async {
+        let job = find_job(&state, job_id).await?;
+        let dir = job_dir(&job)?.canonicalize()?;
+        let metadata: Option<timeline::PreviewSliceView> = runner::read_json(&dir.join("preview_timeline.json"))?;
+        Ok(metadata.filter(|view| latest_preview_slice(&dir).is_ok_and(|path| path == view.path)))
+    }.await)
 }
 
 #[tauri::command]
@@ -947,9 +978,7 @@ async fn build_qa_view(
         }
     }
 
-    let edl_end = display_edl
-        .and_then(|edl| edl.segments.last())
-        .map_or(0, |segment| segment.dst_end_ms);
+    let edl_end = display_edl.map_or(0, Edl::duration_ms);
     let media_end = ingest
         .as_ref()
         .and_then(|item| item.one_pace.duration_secs)
@@ -1020,18 +1049,24 @@ async fn build_qa_view(
 fn raw_edl_path(dir: &Path, manifest: Option<&Manifest>) -> PathBuf {
     manifest
         .and_then(|item| item.artifacts.get("edl"))
-        .cloned()
+        .map(|path| core_types::resolve_job_file(dir, path))
+        .filter(|path| path.is_file())
         .unwrap_or_else(|| dir.join(EDL_FILE))
 }
 
 fn load_display_edl(dir: &Path, manifest: Option<&Manifest>) -> Result<Option<Edl>> {
     let document: Option<EditableEdl> = runner::read_json(&raw_edl_path(dir, manifest))?;
     if !document.as_ref().is_some_and(|document| document.transcribed_phrases)
-        && let Some(refined) = read_refined_edl(dir)?
+        && let Some(mut refined) = read_refined_edl(dir)?
     {
+        refined.resolve_donors(dir);
         return Ok(Some(refined));
     }
-    Ok(document.map(|document| document.edl))
+    Ok(document.map(|document| {
+        let mut edl = document.edl;
+        edl.resolve_donors(dir);
+        edl
+    }))
 }
 
 pub(crate) fn read_refined_edl(dir: &Path) -> Result<Option<Edl>> {
@@ -1089,7 +1124,9 @@ fn build_timeline_spans(edl: &Edl, timeline_end: u64) -> Vec<TimelineSpan> {
         });
     };
 
-    for segment in &edl.segments {
+    let mut ordered: Vec<&EdlSegment> = edl.segments.iter().collect();
+    ordered.sort_by_key(|segment| (segment.dst_start_ms, segment.track));
+    for segment in ordered {
         if cursor < segment.dst_start_ms {
             push_gap(&mut spans, cursor, segment.dst_start_ms);
         }
@@ -1115,7 +1152,7 @@ fn build_timeline_spans(edl: &Edl, timeline_end: u64) -> Vec<TimelineSpan> {
                 manual_offset_ms: *manual_offset_ms,
             }),
         }
-        cursor = segment.dst_end_ms;
+        cursor = cursor.max(segment.dst_end_ms);
     }
 
     if cursor < timeline_end {
@@ -1348,26 +1385,8 @@ fn apply_cut_nudge(left: &mut EdlSegment, right: &mut EdlSegment, delta_ms: i64)
 }
 
 fn validate_edl(edl: &Edl) -> Result<()> {
-    let mut previous_end = 0_u64;
-    for (index, segment) in edl.segments.iter().enumerate() {
-        ensure!(
-            segment.dst_start_ms >= previous_end && segment.dst_start_ms < segment.dst_end_ms,
-            "Invalid destination range on EDL segment {}",
-            index + 1
-        );
-        if let EdlSegmentKind::Match {
-            src_start_ms,
-            src_end_ms,
-            ..
-        } = &segment.kind
-        {
-            ensure!(
-                *src_start_ms < *src_end_ms,
-                "Invalid donor range on EDL segment {}",
-                index + 1
-            );
-        }
-        previous_end = segment.dst_end_ms;
+    if let Some(index) = edl.first_invalid_segment() {
+        anyhow::bail!("Invalid track or range on EDL segment {}", index + 1);
     }
     Ok(())
 }
@@ -1375,7 +1394,11 @@ fn validate_edl(edl: &Edl) -> Result<()> {
 fn normalize_edited_segments(mut segments: Vec<EdlSegment>) -> Vec<EdlSegment> {
     for segment in &mut segments {
         segment.tempo_factor = segment.clamped_tempo_factor();
+        let duration = segment.dst_end_ms.saturating_sub(segment.dst_start_ms);
+        segment.fade_in_ms = segment.fade_in_ms.min(duration);
+        segment.fade_out_ms = segment.fade_out_ms.min(duration);
     }
+    segments.sort_by_key(|segment| (segment.dst_start_ms, segment.track));
     segments
 }
 
@@ -1446,13 +1469,30 @@ async fn handle_finished_progress(app: &tauri::AppHandle, progress: &ProgressEve
 }
 
 async fn find_job(state: &Dashboard, id: String) -> Result<QueuedJob> {
-    state
+    let mut job = state
         .pipeline
         .jobs(&RunScope::Job(id))
         .await?
         .into_iter()
         .next()
-        .context("Pipeline job not found")
+        .context("Pipeline job not found")?;
+    job.manifest_path = resolve_manifest_path(&state.root, &job.manifest_path);
+    Ok(job)
+}
+
+fn resolve_manifest_path(root: &Path, path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        return path.to_owned();
+    }
+    let under_root = root.join(path);
+    if under_root.is_file() {
+        return under_root;
+    }
+    let under_jobs = root.join("jobs").join(path);
+    if under_jobs.is_file() {
+        return under_jobs;
+    }
+    workspace_root().map(|root| root.join(path)).filter(|path| path.is_file()).unwrap_or(under_root)
 }
 
 fn job_dir(job: &QueuedJob) -> Result<&Path> {
@@ -1463,27 +1503,49 @@ fn data_root(app: &tauri::AppHandle) -> Result<PathBuf> {
     if let Some(home) = std::env::var_os("ONEPACE_SYNC_HOME") {
         return Ok(std::path::absolute(home)?);
     }
-    let directory = std::env::current_dir()?;
-    if let Some(workspace) = directory
-        .ancestors()
-        .find(|path| path.join("crates/pipeline/Cargo.toml").is_file())
-    {
-        return Ok(workspace.to_owned());
+    if let Some(workspace) = workspace_root() {
+        return Ok(workspace);
     }
     Ok(app.path().app_local_data_dir()?)
 }
 
+fn workspace_root() -> Option<PathBuf> {
+    let cwd = std::env::current_dir().ok();
+    let exe = std::env::current_exe().ok();
+    let candidates: Vec<_> = [cwd.as_deref(), exe.as_deref().and_then(Path::parent)]
+        .into_iter().flatten().flat_map(Path::ancestors).collect();
+    candidates.iter().find(|path| path.join("crates/pipeline/Cargo.toml").is_file())
+        .or_else(|| candidates.iter().find(|path| path.join("jobs").is_dir()))
+        .or_else(|| candidates.iter().find(|path| {
+            fs::read_to_string(path.join("Cargo.toml")).is_ok_and(|manifest| {
+                manifest.lines().any(|line| line.trim() == "[workspace]")
+                    && !manifest.lines().any(|line| line.trim() == "[package]")
+            })
+        }))
+        .map(|path| path.to_path_buf())
+}
 async fn start(app: tauri::AppHandle, root: PathBuf) -> Result<()> {
     tokio::fs::create_dir_all(&root).await?;
-    let cache_dir = root.join("cache");
-    let jobs_dir = root.join("jobs");
+    // Queue checkpoints can read legacy SQLite paths before the desktop runner sees them.
+    std::env::set_current_dir(&root).context("Could not use the project root for legacy job paths")?;
+    let settings_mgr = Arc::new(settings::SettingsManager::load_or_init(&app, &root)?);
+    let snapshot = settings_mgr.snapshot();
+    let cache_dir = settings_mgr.cache_dir();
+    let jobs_dir = settings_mgr.jobs_dir();
+    let models_dir = settings_mgr.models_dir();
     tokio::fs::create_dir_all(&cache_dir).await?;
     tokio::fs::create_dir_all(&jobs_dir).await?;
+    tokio::fs::create_dir_all(&models_dir).await?;
     app.state::<player::Player>()
-        .configure(root.join("settings.json"), cache_dir.clone());
+        .configure(settings_mgr.settings_path.clone(), cache_dir.clone());
     let asset_scope = app.asset_protocol_scope();
     let _ = asset_scope.allow_directory(&jobs_dir, true);
     let _ = asset_scope.allow_directory(&cache_dir, true);
+    if let Some(export_dir) = snapshot.export_library_dir.as_deref() {
+        let export = settings::resolve_path_from(&root, export_dir);
+        let _ = tokio::fs::create_dir_all(&export).await;
+        let _ = asset_scope.allow_directory(&export, true);
+    }
     let database = root.join("onepace.db");
     let repository = Repository::open(&database).await?;
     let pipeline = PipelineManager::open(&database, &jobs_dir, 1).await?;
@@ -1493,6 +1555,7 @@ async fn start(app: tauri::AppHandle, root: PathBuf) -> Result<()> {
     app.manage(Dashboard {
         root: root.clone(),
         repository: repository.clone(),
+        settings: settings_mgr.clone(),
         catalog_sync: catalog_sync.clone(),
         qa_edit: AsyncMutex::new(()),
         pipeline: pipeline.clone(),
@@ -1516,6 +1579,7 @@ async fn start(app: tauri::AppHandle, root: PathBuf) -> Result<()> {
             match events.recv().await {
                 Ok(progress) => {
                     handle_finished_progress(&event_app, &progress).await;
+                    batch_arc::emit_if_tracked(&event_app, &progress).await;
                     let _ = event_app.emit_to("main", "pipeline-progress", &progress);
                     let _ = event_app.emit_to("player", "pipeline-progress", &progress);
                 }
@@ -1527,7 +1591,7 @@ async fn start(app: tauri::AppHandle, root: PathBuf) -> Result<()> {
             }
         }
     });
-    let runner = Arc::new(runner::LocalRunner::new(root, repository));
+    let runner = Arc::new(runner::LocalRunner::new(root, repository, settings_mgr));
     wake.notify_one();
     tauri::async_runtime::spawn(async move {
         loop {
@@ -1564,6 +1628,7 @@ fn main() {
     tauri::Builder::default()
         .manage(player::Player::default())
         .manage(job_logs::LogWatchers::default())
+        .manage(Arc::new(batch_arc::BatchArcState::default()))
         .on_window_event(|window, event| {
             if matches!(event, tauri::WindowEvent::Destroyed)
                 && let Some(watchers) = window.try_state::<job_logs::LogWatchers>()
@@ -1596,6 +1661,7 @@ fn main() {
             apply_edl_adjustments,
             get_player_timeline_data,
             preview_edl_edit,
+            get_preview_timeline,
             transcribe_timeline_range,
             transcribe_full_episode,
             apply_edl_and_rebuild,
@@ -1605,7 +1671,15 @@ fn main() {
             player::get_player_backend_status,
             player::set_libmpv_path,
             player::browse_libmpv_path,
-            player::player_prepare_fallback
+            player::player_prepare_fallback,
+            settings::get_app_settings,
+            settings::save_app_settings,
+            settings::detect_runtime_paths,
+            settings::pick_directory_or_file,
+            batch_arc::preview_batch_arc,
+            batch_arc::start_batch_arc,
+            batch_arc::cancel_batch_arc,
+            batch_arc::get_batch_arc_status
         ])
         .run(tauri::generate_context!())
         .expect("error while running OnePace Sync");

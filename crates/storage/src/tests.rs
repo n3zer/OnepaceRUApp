@@ -81,6 +81,132 @@ async fn migrations_enable_foreign_keys_and_create_catalog() {
 }
 
 #[tokio::test]
+async fn chronology_migration_backfills_original_numbers_for_existing_episodes() {
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    sqlx::raw_sql(include_str!("../migrations/0001_initial.sql"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO episodes (id, arc, episode_number, title) VALUES
+             ('first', 'Z Arc', 1, 'First'),
+             ('second', 'Z Arc', 2, 'Second'),
+             ('third', 'A Arc', 1, 'Third');
+         INSERT INTO episode_original_numbers VALUES
+             ('first', 320), ('second', 2), ('third', 6);",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::raw_sql(include_str!(
+        "../migrations/0002_episode_chronology_and_progress.sql"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::raw_sql("UPDATE episodes SET arc_order = 0 WHERE arc = 'A Arc'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql(include_str!("../migrations/0003_episode_arc_order_fallback.sql"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let repo = Repository { pool };
+    let episodes = repo.list_episodes_with_progress().await.unwrap();
+    assert_eq!(repo.list_arcs().await.unwrap(), ["Z Arc", "A Arc"]);
+    assert_eq!(
+        episodes
+            .iter()
+            .map(|episode| (
+                episode.id.as_str(),
+                episode.earliest_original_episode_number,
+            ))
+            .collect::<Vec<_>>(),
+        [
+            ("first", Some(320)),
+            ("second", Some(2)),
+            ("third", Some(6))
+        ]
+    );
+    assert!(
+        episodes
+            .iter()
+            .all(|episode| !episode.is_watched && episode.watched_at.is_none())
+    );
+}
+
+#[tokio::test]
+async fn episode_progress_survives_catalog_updates_and_jobs_follow_story_order() {
+    let repo = queued_job().await;
+    let first = episode();
+    let mut earlier = EpisodeCatalogEntry {
+        id: "earlier".into(),
+        arc: "Z Arc".into(),
+        arc_order: 1,
+        episode_number: 2,
+        title: "Earlier episode".into(),
+        original_episode_numbers: vec![8, 2],
+        earliest_original_episode_number: Some(2),
+        is_watched: false,
+        watched_at: None,
+    };
+    let later = EpisodeCatalogEntry {
+        id: first.id.clone(),
+        arc: first.arc.clone(),
+        arc_order: 2,
+        episode_number: 1,
+        title: first.title.clone(),
+        original_episode_numbers: first.original_episode_numbers.clone(),
+        earliest_original_episode_number: Some(1),
+        is_watched: false,
+        watched_at: None,
+    };
+    repo.upsert_catalog_episode(&later).await.unwrap();
+    repo.upsert_catalog_episode(&earlier).await.unwrap();
+    repo.enqueue_job(
+        "earlier-job",
+        "batch",
+        &earlier.id,
+        "fetch",
+        "manifest.json",
+    )
+    .await
+    .unwrap();
+    assert_eq!(repo.list_arcs().await.unwrap(), ["Z Arc", "Romance Dawn"]);
+    assert_eq!(
+        repo.jobs_in_batch("batch").await.unwrap()[0].id,
+        "earlier-job"
+    );
+    assert_eq!(
+        repo.episodes_for_original(2).await.unwrap()[0].id,
+        earlier.id
+    );
+
+    repo.set_episode_watched(&earlier.id, true).await.unwrap();
+    let watched = repo.list_episodes_with_progress().await.unwrap().remove(0);
+    assert_eq!(watched.id, earlier.id);
+    assert_eq!(watched.earliest_original_episode_number, Some(2));
+    assert!(watched.is_watched && watched.watched_at.is_some());
+
+    earlier.title = "Updated episode".into();
+    repo.upsert_catalog_episode(&earlier).await.unwrap();
+    repo.set_episode_watched(&earlier.id, true).await.unwrap();
+    let updated = repo.list_episodes_with_progress().await.unwrap().remove(0);
+    assert_eq!(updated.title, earlier.title);
+    assert_eq!(updated.watched_at, watched.watched_at);
+
+    repo.set_episode_watched(&earlier.id, false).await.unwrap();
+    let unwatched = repo.list_episodes_with_progress().await.unwrap().remove(0);
+    assert!(!unwatched.is_watched);
+    assert_eq!(unwatched.watched_at, None);
+}
+
+#[tokio::test]
 async fn checkpoint_updates_atomically_and_rejects_stale_revisions() {
     let repo = queued_job().await;
     let queued = repo.jobs_in_batch("batch").await.unwrap();

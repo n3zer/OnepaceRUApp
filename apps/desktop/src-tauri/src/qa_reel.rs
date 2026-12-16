@@ -107,8 +107,13 @@ pub(super) async fn generate(dir: &Path, report: &AuditReport) -> Result<Option<
 }
 
 fn command(tools: Option<&super::log_tools::MediaTools>) -> Command {
-    let path = tools.map_or_else(|| PathBuf::from("ffmpeg"), |tools| tools.path("ffmpeg"));
+    let path = tools.map_or_else(
+        || crate::settings::resolve_tool_executable("ffmpeg"),
+        |tools| tools.path("ffmpeg"),
+    );
     let mut command = Command::new(path);
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000);
     command.args([
         "-nostdin",
         "-v",

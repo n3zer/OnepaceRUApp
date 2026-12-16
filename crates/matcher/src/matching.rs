@@ -71,11 +71,18 @@ pub enum MatchError {
 /// Runs the primary pass over previously extracted fingerprints.
 /// Use `match_media` when the donor pixels are available for pHash recovery.
 pub fn match_fingerprints(
-    reference: &[FrameFingerprint],
+    reference_frames: &[FrameFingerprint],
     donors: &[DonorFrames<'_>],
     options: MatchOptions,
 ) -> Result<MatchReport, MatchError> {
-    let (reference, timelines, runs) = primary(reference, donors, options)?;
+    let (reference, timelines, mut runs) = primary(reference_frames, donors, options)?;
+    bridge_diagonal_gaps(
+        &reference,
+        &timelines,
+        reference_frames,
+        donors,
+        &mut runs,
+    );
     Ok(report(&reference, &timelines, donors, &runs))
 }
 
@@ -173,6 +180,13 @@ pub async fn match_media(
         runs.extend(recovered);
         runs.sort_unstable_by_key(|run| run.start);
     }
+    bridge_diagonal_gaps(
+        &reference,
+        &timelines,
+        &reference_frames,
+        &donors,
+        &mut runs,
+    );
     let mut result = report(&reference, &timelines, &donors, &runs);
     let edl = output.join(EDL_FILE);
     result.qa.debug_artifact_paths.push(edl.clone());
@@ -337,10 +351,10 @@ fn report(
             segments.push(gap(cursor, start_ms));
         }
         let avg = run.hamming as f64 / run.support as f64;
-        segments.push(EdlSegment {
-            dst_start_ms: start_ms,
-            dst_end_ms: end_ms,
-            kind: EdlSegmentKind::Match {
+        segments.push(EdlSegment::new(
+            start_ms,
+            end_ms,
+            EdlSegmentKind::Match {
                 donor_file: donors[run.donor].path.to_owned(),
                 src_start_ms,
                 src_end_ms,
@@ -348,7 +362,7 @@ fn report(
                 avg_hamming: avg,
                 manual_offset_ms: None,
             },
-        });
+        ));
         if previous_source_end[run.donor].is_some_and(|previous| src_start_ms < previous) {
             regressions += 1;
             let mut problem = issue(
@@ -424,12 +438,119 @@ fn report(
     }
 }
 
-fn gap(start: u64, end: u64) -> EdlSegment {
-    EdlSegment {
-        dst_start_ms: start,
-        dst_end_ms: end,
-        kind: EdlSegmentKind::Gap,
+fn bridge_diagonal_gaps(
+    reference: &Timeline,
+    timelines: &[Timeline],
+    reference_frames: &[FrameFingerprint],
+    donors: &[DonorFrames<'_>],
+    runs: &mut Vec<Run>,
+) {
+    if runs.len() < 2 {
+        return;
     }
+    let mut merged = Vec::with_capacity(runs.len());
+    let mut iter = runs.drain(..);
+    let Some(mut current) = iter.next() else {
+        return;
+    };
+    for next in iter {
+        if let Some((matched, hamming)) =
+            diagonal_bridge(reference, timelines, reference_frames, donors, current, next)
+        {
+            current.end = next.end;
+            current.src_end = next.src_end;
+            current.support += matched + next.support;
+            current.hamming += hamming + next.hamming;
+            current.recovered |= next.recovered;
+        } else {
+            merged.push(current);
+            current = next;
+        }
+    }
+    merged.push(current);
+    *runs = merged;
+}
+
+fn diagonal_bridge(
+    reference: &Timeline,
+    timelines: &[Timeline],
+    reference_frames: &[FrameFingerprint],
+    donors: &[DonorFrames<'_>],
+    left: Run,
+    right: Run,
+) -> Option<(usize, u64)> {
+    if left.donor != right.donor || left.end >= right.start || left.src_end > right.src_start {
+        return None;
+    }
+    let donor = &timelines[left.donor];
+    let donor_frames = donors[left.donor].frames;
+    let gap_dst_us = reference.bounds[right.start] - reference.bounds[left.end];
+    let gap_src_us = donor.bounds[right.src_start] - donor.bounds[left.src_end];
+    if gap_dst_us.abs_diff(gap_src_us) > 250_000 {
+        return None;
+    }
+    let ref_span_us = reference.bounds[right.start] - reference.bounds[left.end - 1];
+    let src_span_us = donor.bounds[right.src_start] - donor.bounds[left.src_end - 1];
+    if ref_span_us == 0 {
+        return None;
+    }
+    if gap_dst_us > 1_000_000 && (src_span_us * 100 < ref_span_us * 97 || src_span_us * 100 > ref_span_us * 103) {
+        return None;
+    }
+
+    let mut unmasked = 0usize;
+    let mut matched = 0usize;
+    let mut hamming = 0u64;
+    let mut masked_start: Option<u64> = None;
+    let search_lo = left.src_end.saturating_sub(1);
+    let search_hi = right.src_start.min(donor_frames.len().saturating_sub(1));
+    let donor_times = &donor.bounds[..donor.frames()];
+
+    for frame in left.end..right.start {
+        let frame_time = reference.bounds[frame];
+        let ref_fp = &reference_frames[frame];
+        if ref_fp.is_masked {
+            let start = *masked_start.get_or_insert(frame_time);
+            if reference.bounds[frame + 1].saturating_sub(start) > solver::MASK_BRIDGE_US {
+                return None;
+            }
+            continue;
+        }
+        let target = donor.bounds[left.src_end - 1]
+            + ((u128::from(frame_time - reference.bounds[left.end - 1])
+                * u128::from(src_span_us))
+                / u128::from(ref_span_us)) as u64;
+        let idx = donor_times.partition_point(|&t| t < target);
+        let lo = idx.saturating_sub(2).max(search_lo);
+        let hi = (idx + 2).min(search_hi);
+        let best = (lo..=hi)
+            .filter_map(|i| {
+                (!donor_frames[i].is_masked)
+                    .then(|| (ref_fp.dhash ^ donor_frames[i].dhash).count_ones())
+            })
+            .min();
+        match best {
+            None => {
+                let start = *masked_start.get_or_insert(frame_time);
+                if reference.bounds[frame + 1].saturating_sub(start) > solver::MASK_BRIDGE_US {
+                    return None;
+                }
+            }
+            Some(dist) => {
+                masked_start = None;
+                unmasked += 1;
+                if dist <= DHASH_DISTANCE + 2 {
+                    matched += 1;
+                    hamming += u64::from(dist);
+                }
+            }
+        }
+    }
+    (unmasked >= 1 && matched * 10 >= unmasked * 7).then_some((matched, hamming))
+}
+
+fn gap(start: u64, end: u64) -> EdlSegment {
+    EdlSegment::new(start, end, EdlSegmentKind::Gap)
 }
 
 #[cfg(test)]

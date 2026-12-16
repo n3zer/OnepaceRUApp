@@ -5,10 +5,10 @@ use tokio::process::Command;
 use super::*;
 
 fn matched(dst: (u64, u64), donor: &Path, src: (u64, u64), confidence: f64) -> EdlSegment {
-    EdlSegment {
-        dst_start_ms: dst.0,
-        dst_end_ms: dst.1,
-        kind: EdlSegmentKind::Match {
+    EdlSegment::new(
+        dst.0,
+        dst.1,
+        EdlSegmentKind::Match {
             donor_file: donor.to_owned(),
             src_start_ms: src.0,
             src_end_ms: src.1,
@@ -16,7 +16,7 @@ fn matched(dst: (u64, u64), donor: &Path, src: (u64, u64), confidence: f64) -> E
             avg_hamming: 3.25,
             manual_offset_ms: None,
         },
-    }
+    )
 }
 
 #[test]
@@ -30,11 +30,7 @@ fn generates_match_plot_from_mock_edl() {
                 (6_000, 11_000),
                 0.97,
             ),
-            EdlSegment {
-                dst_start_ms: 5_000,
-                dst_end_ms: 8_000,
-                kind: EdlSegmentKind::Gap,
-            },
+            EdlSegment::new(5_000, 8_000, EdlSegmentKind::Gap),
             matched(
                 (8_000, 14_000),
                 Path::new("episode-2.mkv"),

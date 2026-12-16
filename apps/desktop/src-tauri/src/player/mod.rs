@@ -104,8 +104,15 @@ impl Player {
     pub fn configure(&self, settings_path: PathBuf, cache_dir: PathBuf) {
         let configured = fs::read(&settings_path)
             .ok()
-            .and_then(|bytes| serde_json::from_slice::<PlayerSettings>(&bytes).ok())
-            .and_then(|settings| settings.libmpv_path);
+            .and_then(|bytes| serde_json::from_slice::<core_types::AppSettings>(&bytes).ok())
+            .and_then(|settings| settings.libmpv_path)
+            .map(PathBuf::from)
+            .or_else(|| {
+                fs::read(&settings_path)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<PlayerSettings>(&bytes).ok())
+                    .and_then(|settings| settings.libmpv_path)
+            });
         if let Ok(mut data) = self.lock() {
             data.settings_path = Some(settings_path);
             data.cache_dir = Some(cache_dir);
@@ -425,13 +432,13 @@ impl Player {
         }
         let _ = tauri::async_runtime::spawn_blocking(move || drop(old_session)).await;
         if let Some(path) = settings_path {
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            let payload = PlayerSettings {
-                libmpv_path: normalized,
-            };
-            fs::write(&path, serde_json::to_vec_pretty(&payload)?)?;
+            let mut app_settings = fs::read(&path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<core_types::AppSettings>(&bytes).ok())
+                .unwrap_or_default()
+                .normalized();
+            app_settings.libmpv_path = normalized.map(|p| p.to_string_lossy().into_owned());
+            crate::settings::write_settings_file(&path, &app_settings)?;
         }
         Ok(status)
     }

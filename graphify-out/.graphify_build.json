@@ -1,0 +1,1 @@
+{"excludes": ["target", ".codex", "jobs", "cache"], "gitignore": true, "code_only": false}

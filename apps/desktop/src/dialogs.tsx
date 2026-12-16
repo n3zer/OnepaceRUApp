@@ -101,14 +101,15 @@ export function CatalogDialog({ episodes, catalogSync, onQueue, onClose }: {
   </Dialog>
 }
 
-export function QueueDialog({ episodes, initialArc, catalogSync, onQueue, onClose }: {
-  episodes: Episode[]; initialArc?: string; catalogSync: CatalogSync;
+export function QueueDialog({ episodes, initialArc, preferredStudios, catalogSync, onQueue, onClose }: {
+  episodes: Episode[]; initialArc?: string; preferredStudios?: string[]; catalogSync: CatalogSync;
   onQueue: (selection: Selection, studio: string) => Promise<void>; onClose: () => void
 }) {
+  const studioChoices = preferredStudios?.length ? preferredStudios : ['AniLibria', 'AniMedia', 'Shachiburi']
   const arcs = catalogArcs(episodes)
   const [selected, setSelected] = useState(initialArc ?? '')
   const arc = arcs.includes(selected) ? selected : (arcs[0] ?? '')
-  const [studio, setStudio] = useState('AniLibria')
+  const [studio, setStudio] = useState(studioChoices[0] ?? 'AniLibria')
   const [checked, setChecked] = useState<Set<string>>(() => new Set())
   const [entireArc, setEntireArc] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -142,7 +143,7 @@ export function QueueDialog({ episodes, initialArc, catalogSync, onQueue, onClos
     {episodes.length ? <form onSubmit={submit}>
       <div className="grid grid-cols-2 gap-3 dialog-fields">
         <label>Arc<select value={arc} onChange={(event) => setSelected(event.target.value)}>{arcs.map((item) => <option key={item}>{item}</option>)}</select></label>
-        <label>Dub studio<input required list="studios" value={studio} onChange={(event) => setStudio(event.target.value)} /><datalist id="studios"><option value="AniLibria"/><option value="AniDUB"/><option value="Shachiburi"/></datalist></label>
+        <label>Dub studio<input required list="studios" value={studio} onChange={(event) => setStudio(event.target.value)} /><datalist id="studios">{studioChoices.map((name) => <option key={name} value={name} />)}</datalist></label>
       </div>
       <label className="arc-toggle"><input type="checkbox" checked={entireArc} onChange={(event) => setEntireArc(event.target.checked)} /> Queue the entire arc</label>
       <div className="episode-list">

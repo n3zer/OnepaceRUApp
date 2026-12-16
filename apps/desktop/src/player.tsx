@@ -6,6 +6,7 @@ import { AudioLines, CircleAlert, Film, FolderOpen, Layers, LoaderCircle, Maximi
 import '@fontsource-variable/manrope'
 import { api, type HighlightMarkerEvent, type MediaKind, type PreviewSliceView, type QaView, type TimelineMarker } from './api'
 import { TimelineDock, type TimelineMode } from './timeline-dock'
+import { donorLabel } from './timeline-model'
 import { formatTimecodeMs, QaInspector } from './qa-inspector'
 import './styles.css'
 import './player.css'
@@ -268,6 +269,9 @@ function Player() {
       stops.push(await listen('player-media-changed', () => {
         if (mounted && isFallback) void loadFallbackMedia(undefined, false)
       }))
+      stops.push(await listen<PreviewSliceView>('player-preview-slice', ({ payload }) => {
+        if (mounted && (!activeJobId || payload.job_id === activeJobId)) setPreviewMeta(payload)
+      }))
       stops.push(await listen<HighlightMarkerEvent>('player-highlight-marker', (event) => {
         if (!mounted) return
         if (event.payload.marker_id) setSelectedMarkerId(event.payload.marker_id)
@@ -473,11 +477,18 @@ function Player() {
     const keys = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey || event.metaKey || !loaded) return
       const target = event.target as HTMLElement | null
-      if (target?.closest('input:not([type=range]), [contenteditable]')) return
-      if ([' ', 'ArrowLeft', 'ArrowRight'].includes(event.key) && target?.closest('input, select, button')) return
+      if (target?.closest('input, textarea, select, [contenteditable]')) return
+      if (event.key === ' ' && target?.closest('button')) return
+      if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+        event.preventDefault()
+        const step = event.shiftKey ? 0.042 : 1
+        void control({ kind: 'jump', seconds: event.key === 'ArrowLeft' ? -step : step })
+        return
+      }
+      if (event.shiftKey) return
       const action: Control | undefined = ({
         '[': { kind: 'speed_step', direction: -1 }, ']': { kind: 'speed_step', direction: 1 },
-        ' ': { kind: 'toggle_pause' }, ArrowLeft: { kind: 'jump', seconds: -5 }, ArrowRight: { kind: 'jump', seconds: 5 },
+        ' ': { kind: 'toggle_pause' },
         f: { kind: 'fullscreen' }, Escape: { kind: 'exit_fullscreen' },
       } as Record<string, Control>)[event.key]
       if (action) { event.preventDefault(); void control(action) }
@@ -517,21 +528,32 @@ function Player() {
   }, [toggleTimeline])
 
   const inPreview = state?.media_kind === 'preview_slice'
+  useEffect(() => {
+    if (!native || !inPreview || !activeJobId) return
+    let cancelled = false
+    void invoke<PreviewSliceView | null>('get_preview_timeline', { jobId: activeJobId })
+      .then((view) => { if (!cancelled && view) setPreviewMeta(view) })
+      .catch(() => {})
+    return () => { cancelled = true }
+  }, [inPreview, activeJobId])
+
   const timelineMode: TimelineMode = inPreview ? 'preview' : state?.media_kind === 'qa_reel' ? 'other' : 'final'
-  const sliceStartMs = previewMeta
-    ? Math.max(0, Math.min(previewMeta.center_ms - Math.floor(previewMeta.window_ms / 2), (qa?.duration_ms ?? Number.POSITIVE_INFINITY) - previewMeta.window_ms))
-    : 0
+  const preview = previewMeta?.job_id === activeJobId ? previewMeta : null
+  const sliceStartMs = preview?.preview_offset_ms ?? 0
   const timelinePositionMs = (state?.position ?? 0) * 1_000 + (inPreview ? sliceStartMs : 0)
 
   const timelineSeek = async (ms: number) => {
-    if (inPreview && previewMeta) {
+    if (inPreview && preview) {
       const relative = ms - sliceStartMs
-      if (relative >= 0 && relative <= previewMeta.window_ms) { void control({ kind: 'seek', seconds: relative / 1_000 }); return }
+      if (relative >= 0 && relative < preview.window_ms) { void control({ kind: 'seek', seconds: relative / 1_000 }); return }
     }
     if (!state?.media_kind || state.media_kind === 'final_mkv') { void control({ kind: 'seek', seconds: ms / 1_000 }); return }
     if (!activeJobId) return
     try { await api.seekMarker(activeJobId, ms + 2_000, null); setError('') } catch (cause) { setError(String(cause)) }
   }
+  const seekFromPlayer = (seconds: number) => inPreview
+    ? timelineSeek(seconds * 1_000)
+    : control({ kind: 'seek', seconds })
 
   const timelineMarkerSeek = async (marker: TimelineMarker) => {
     setSelectedMarkerId(marker.id)
@@ -543,8 +565,10 @@ function Player() {
 
   const activeSpeed = state?.speed ?? 1
   const speeds = presets.includes(activeSpeed) ? presets : [...presets, activeSpeed].sort((a, b) => a - b)
-  const position = scrub ?? state?.position ?? 0
-  const duration = state?.duration ?? (qa ? qa.duration_ms / 1_000 : 0)
+  const position = scrub ?? timelinePositionMs / 1_000
+  const duration = inPreview
+    ? (preview?.total_duration_ms || qa?.duration_ms || sliceStartMs + (state?.duration ?? 0) * 1_000) / 1_000
+    : state?.duration ?? (qa ? qa.duration_ms / 1_000 : 0)
   const rebuilding = state?.rebuilding || qa?.rebuilding || false
   const status = error || state?.error
   const unavailable = !native || !loaded || rebuilding || fallbackPreparing
@@ -786,14 +810,14 @@ function Player() {
               const bounds = event.currentTarget.getBoundingClientRect()
               if (bounds.width <= 0) return
               const ratio = Math.max(0, Math.min(1, (event.clientX - bounds.left) / bounds.width))
-              void control({ kind: 'seek', seconds: (ratio * timelineDurationMs) / 1_000 })
+              void timelineSeek(ratio * timelineDurationMs)
             }}
           >
             {qa.spans.map((span, index) => {
               const leftPct = (span.start_ms / timelineDurationMs) * 100
               const widthPct = Math.max(0.15, ((span.end_ms - span.start_ms) / timelineDurationMs) * 100)
               const label = span.kind === 'match'
-                ? `Matched (${formatTimecodeMs(span.start_ms)} – ${formatTimecodeMs(span.end_ms)}${span.donor_file ? ` · ${span.donor_file}` : ''})`
+                ? `Matched (${formatTimecodeMs(span.start_ms)} – ${formatTimecodeMs(span.end_ms)}${span.donor_file ? ` · ${donorLabel(span.donor_file)}` : ''})`
                 : `Gap (${formatTimecodeMs(span.start_ms)} – ${formatTimecodeMs(span.end_ms)})`
               return (
                 <div
@@ -846,8 +870,8 @@ function Player() {
           style={{ '--fill': `${duration ? Math.min(100, position / duration * 100) : 0}%` } as React.CSSProperties}
           onPointerDown={(event) => { dragging.current = true; event.currentTarget.setPointerCapture(event.pointerId) }}
           onPointerCancel={() => { dragging.current = false; setScrub(null) }}
-          onPointerUp={(event) => { dragging.current = false; setScrub(null); void control({ kind: 'seek', seconds: event.currentTarget.valueAsNumber }) }}
-          onChange={(event) => { const seconds = event.currentTarget.valueAsNumber; if (dragging.current) setScrub(seconds); else void control({ kind: 'seek', seconds }) }} />
+          onPointerUp={(event) => { dragging.current = false; setScrub(null); void seekFromPlayer(event.currentTarget.valueAsNumber) }}
+          onChange={(event) => { const seconds = event.currentTarget.valueAsNumber; if (dragging.current) setScrub(seconds); else void seekFromPlayer(seconds) }} />
         <span>{formatTime(duration)}</span>
       </div>
       <div className="player-toolbar">

@@ -267,3 +267,13 @@ fn phash_is_brightness_tolerant_and_recovery_stays_inside_long_gaps() {
     assert_eq!(result.qa.metrics["phash_recovered_segments"], 1.0);
     assert_match(&result.edl.segments[1], "donor.mkv", 2000..4400, 2000..4400);
 }
+
+#[test]
+fn timeline_nudges_duplicate_millisecond_pts_monotonically() {
+    let dup_codes = codes(500, 50);
+    let mut seq = frames(&dup_codes, 0);
+    seq[2].pkt_pts_time.ticks = seq[1].pkt_pts_time.ticks;
+    let timeline = Timeline::new(&seq).unwrap();
+    assert_eq!(timeline.frames(), seq.len());
+    assert!(timeline.bounds.windows(2).all(|pair| pair[1] > pair[0]));
+}

@@ -28,6 +28,7 @@ pub struct IngestOptions {
     pub output_dir: PathBuf,
     pub watchdog: Duration,
     pub reference_audio_stream: Option<u32>,
+    pub donor_ru_stream: Option<u32>,
     pub ffprobe: PathBuf,
     pub ffmpeg: PathBuf,
 }
@@ -40,6 +41,7 @@ impl IngestOptions {
             output_dir,
             watchdog: Duration::from_secs(180),
             reference_audio_stream: None,
+            donor_ru_stream: None,
             ffprobe: "ffprobe".into(),
             ffmpeg: "ffmpeg".into(),
         }

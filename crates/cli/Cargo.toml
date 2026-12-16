@@ -9,6 +9,7 @@ audio-engine = { path = "../audio-engine" }
 chrono.workspace = true
 clap.workspace = true
 core-types = { path = "../core-types" }
+fetcher = { path = "../fetcher" }
 matcher = { path = "../matcher" }
 pipeline = { path = "../pipeline" }
 qa-auditor = { path = "../qa-auditor" }
@@ -19,3 +20,9 @@ tempfile = "3"
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["json"] }
+url = { version = "2", features = ["serde"] }
+
+[dev-dependencies]
+crc32fast = "1"
+librqbit = { version = "9.1", default-features = false, features = ["rust-tls"] }
+tokio = { workspace = true, features = ["fs", "io-util", "net", "process", "sync", "time"] }

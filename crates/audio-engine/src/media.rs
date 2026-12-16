@@ -1,20 +1,37 @@
+pub mod cache;
+mod pcm;
+
 use std::{
     io::{self, Write},
     path::Path,
     process::{Output, Stdio},
+    sync::Arc,
 };
 
 use serde::Deserialize;
-use tokio::{fs, process::Command, time};
+use tokio::{process::Command, time};
 
 use crate::{CalibrationError, CalibrationOptions, DonorStreams, signal::SAMPLE_RATE};
+use cache::{Cache, FileVersion, Tool};
+
+pub use cache::tool_path;
+pub use pcm::{
+    EbuTrack, Pcm, StereoPcm, clear_episode_caches, decoded_pcm, decoded_stereo_pcm, ebu_track,
+    peak_buckets, waveform_pcm,
+};
+
+#[derive(Debug)]
+pub(super) struct Attachment {
+    pub filename: Option<String>,
+    pub mimetype: Option<String>,
+}
 
 #[derive(Debug)]
 pub(super) struct Media {
     pub origin_ms: f64,
     pub text_subtitles: Vec<u32>,
+    pub attachments: Vec<Attachment>,
     pub duration_ms: Option<f64>,
-    pub mobile_video: bool,
     tracks: Vec<AudioTrack>,
 }
 
@@ -34,52 +51,43 @@ enum Language {
 }
 
 #[derive(Deserialize)]
-struct Probe {
-    streams: Vec<Stream>,
-    format: Option<Format>,
+pub struct StreamMetadata {
+    pub streams: Vec<Stream>,
+    pub format: Option<Format>,
 }
 
 #[derive(Deserialize)]
-struct Format {
-    duration: Option<String>,
+pub struct Format {
+    pub duration: Option<String>,
+    pub start_time: Option<String>,
 }
 
 #[derive(Deserialize)]
-struct Stream {
-    index: u32,
-    codec_type: String,
-    codec_name: Option<String>,
-    pix_fmt: Option<String>,
+pub struct Stream {
+    pub index: u32,
+    pub codec_type: String,
+    pub codec_name: Option<String>,
     duration: Option<String>,
     start_time: Option<String>,
     #[serde(default)]
-    disposition: Disposition,
+    pub disposition: Disposition,
     #[serde(default)]
-    tags: std::collections::BTreeMap<String, String>,
+    pub tags: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Default, Deserialize)]
-struct Disposition {
+pub struct Disposition {
     #[serde(default)]
-    default: u8,
+    pub default: u8,
     #[serde(default)]
-    attached_pic: u8,
+    pub attached_pic: u8,
 }
 
 pub(super) async fn probe(
     path: &Path,
     options: &CalibrationOptions,
 ) -> Result<Media, CalibrationError> {
-    if !fs::metadata(path).await?.is_file() {
-        return Err(
-            io::Error::new(io::ErrorKind::InvalidInput, "expected a local media file").into(),
-        );
-    }
-    let mut command = Command::new(&options.ffprobe);
-    command.args(["-v", "error", "-protocol_whitelist", "file", "-show_streams",
-        "-show_entries", "stream=index,codec_type,codec_name,pix_fmt,start_time,duration:stream_tags=language,DURATION:stream_disposition=default,attached_pic:format=duration",
-        "-of", "json", "-i"]).arg(path);
-    let probe: Probe = serde_json::from_slice(&run(command, options).await?.stdout)?;
+    let probe = stream_metadata(path, options).await?;
     let video = probe
         .streams
         .iter()
@@ -103,9 +111,6 @@ pub(super) async fn probe(
         .or_else(|| seconds(probe.format.as_ref()?.duration.as_deref()))
         .map(|end| end * 1000.0 - origin_ms)
         .filter(|end| *end > 0.0);
-    let mobile_video = video.is_some_and(|stream| {
-        stream.codec_name.as_deref() == Some("h264") && stream.pix_fmt.as_deref() == Some("yuv420p")
-    });
     let text_subtitles = probe
         .streams
         .iter()
@@ -115,9 +120,27 @@ pub(super) async fn probe(
         })
         .map(|stream| stream.index)
         .collect();
+    let attachments = probe
+        .streams
+        .iter()
+        .filter(|stream| stream.codec_type == "attachment")
+        .map(|stream| {
+            let tag = |name: &str| {
+                stream
+                    .tags
+                    .iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                    .map(|(_, value)| value.clone())
+            };
+            Attachment {
+                filename: tag("filename"),
+                mimetype: tag("mimetype"),
+            }
+        })
+        .collect();
     let tracks = probe
         .streams
-        .into_iter()
+        .iter()
         .filter(|stream| stream.codec_type == "audio")
         .map(|stream| {
             let language = stream
@@ -143,10 +166,53 @@ pub(super) async fn probe(
     Ok(Media {
         origin_ms,
         text_subtitles,
+        attachments,
         duration_ms,
-        mobile_video,
         tracks,
     })
+}
+
+/// Share one FFprobe result between assembly, analysis, and the editor.
+pub async fn stream_metadata(
+    path: &Path,
+    options: &CalibrationOptions,
+) -> Result<Arc<StreamMetadata>, CalibrationError> {
+    static PROBES: Cache<(FileVersion, Tool), StreamMetadata> = Cache::new(128, usize::MAX, |_| 1);
+    let key = (FileVersion::read(path)?, Tool::new(&options.ffprobe));
+    PROBES.get(key.clone(), async {
+        let mut command = tool_command(&key.1.path);
+        command.args(["-v", "error", "-protocol_whitelist", "file", "-show_streams",
+            "-show_entries", "stream=index,codec_type,codec_name,pix_fmt,start_time,duration:stream_tags=language,DURATION,filename,mimetype,title:stream_disposition=default,attached_pic:format=duration,start_time",
+            "-of", "json", "-i"]).arg(&key.0.path);
+        Ok(serde_json::from_slice(&run(command, options).await?.stdout)?)
+    }).await
+}
+
+pub fn tool_command(program: &Path) -> Command {
+    let mut command = Command::new(tool_path(program));
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000);
+    #[cfg(not(windows))]
+    let _ = &mut command;
+    command
+}
+
+pub(super) async fn supports_librubberband(ffmpeg: &Path) -> bool {
+    static FILTERS: Cache<Tool, bool> = Cache::new(16, usize::MAX, |_| 1);
+    let key = Tool::new(ffmpeg);
+    FILTERS
+        .get(key.clone(), async {
+            let mut command = tool_command(&key.path);
+            command.args(["-hide_banner", "-filters"]);
+            let output = run(command, &CalibrationOptions::default()).await?;
+            Ok::<_, CalibrationError>(
+                String::from_utf8_lossy(&output.stdout)
+                    .split_ascii_whitespace()
+                    .any(|token| token == "rubberband"),
+            )
+        })
+        .await
+        .is_ok_and(|available| *available)
 }
 
 impl Media {
@@ -157,7 +223,12 @@ impl Media {
     pub fn reference(&self, path: &Path, explicit: Option<u32>) -> Result<u32, CalibrationError> {
         self.choose(path, explicit, Language::Japanese, "Japanese reference")?
             .or_else(|| self.single_untagged(None))
+            .or_else(|| self.single_non_russian_reference())
             .ok_or_else(|| track_error(path, "Japanese reference"))
+    }
+
+    pub fn has_single_audio_track(&self) -> bool {
+        self.tracks.len() == 1
     }
 
     pub fn donor(
@@ -213,6 +284,12 @@ impl Media {
         })
     }
 
+    fn single_non_russian_reference(&self) -> Option<u32> {
+        // Fan muxes with a single audio track sometimes leave a default `"eng"` tag on Japanese audio.
+        (self.tracks.len() == 1 && self.tracks[0].language != Language::Russian)
+            .then_some(self.tracks[0].index)
+    }
+
     fn single_untagged(&self, except: Option<u32>) -> Option<u32> {
         let mut candidates = self
             .tracks
@@ -250,9 +327,41 @@ pub(super) async fn decode(
     duration_ms: f64,
     options: &CalibrationOptions,
 ) -> Result<Vec<i16>, CalibrationError> {
+    decode_with_filter(path, origin_ms, track, start_ms, duration_ms, None, options).await
+}
+
+pub(super) async fn decode_speech_band(
+    path: &Path,
+    origin_ms: f64,
+    track: u32,
+    start_ms: f64,
+    duration_ms: f64,
+    options: &CalibrationOptions,
+) -> Result<Vec<i16>, CalibrationError> {
+    decode_with_filter(
+        path,
+        origin_ms,
+        track,
+        start_ms,
+        duration_ms,
+        Some("highpass=f=300,lowpass=f=3400"),
+        options,
+    )
+    .await
+}
+
+async fn decode_with_filter(
+    path: &Path,
+    origin_ms: f64,
+    track: u32,
+    start_ms: f64,
+    duration_ms: f64,
+    extra_filter: Option<&str>,
+    options: &CalibrationOptions,
+) -> Result<Vec<i16>, CalibrationError> {
     let start = (origin_ms + start_ms) / 1000.0;
     let end = start + duration_ms / 1000.0;
-    let mut command = Command::new(&options.ffmpeg);
+    let mut command = tool_command(&options.ffmpeg);
     command.args([
         "-v",
         "error",
@@ -267,8 +376,11 @@ pub(super) async fn decode(
             .args(["-noaccurate_seek", "-seek_timestamp", "1", "-ss"])
             .arg(format!("{:.6}", start - 1.0));
     }
+    let filter_suffix = extra_filter
+        .map(|filter| format!(",{filter}"))
+        .unwrap_or_default();
     command.arg("-i").arg(path).arg("-map").arg(format!("0:{track}"))
-        .arg("-af").arg(format!("atrim=start={start:.6}:end={end:.6},asetpts=PTS-({start:.6})/TB,aresample={SAMPLE_RATE}:async=1:first_pts=0"))
+        .arg("-af").arg(format!("atrim=start={start:.6}:end={end:.6},asetpts=PTS-({start:.6})/TB,aresample={SAMPLE_RATE}:async=1:first_pts=0{filter_suffix}"))
         .args(["-vn", "-sn", "-dn", "-ac", "1", "-c:a", "pcm_s16le", "-f", "s16le", "pipe:1"]);
     let output = run(command, options).await?;
     Ok(output
@@ -276,6 +388,26 @@ pub(super) async fn decode(
         .chunks_exact(2)
         .map(|bytes| i16::from_le_bytes([bytes[0], bytes[1]]))
         .collect())
+}
+
+pub(super) async fn speech_band_rms(
+    path: &Path,
+    origin_ms: f64,
+    track: u32,
+    start_ms: f64,
+    duration_ms: f64,
+    options: &CalibrationOptions,
+) -> Result<Option<f64>, CalibrationError> {
+    let pcm = decode_speech_band(path, origin_ms, track, start_ms, duration_ms, options).await?;
+    if pcm.is_empty() {
+        return Ok(None);
+    }
+    let mean_sq = pcm
+        .iter()
+        .map(|&sample| (f64::from(sample) / 32768.0).powi(2))
+        .sum::<f64>()
+        / pcm.len() as f64;
+    Ok(Some(mean_sq.sqrt()))
 }
 
 pub(super) async fn encode_ab(
@@ -286,7 +418,7 @@ pub(super) async fn encode_ab(
     let mut temp = tempfile::NamedTempFile::new_in(dir)?;
     temp.write_all(raw)?;
     temp.as_file().sync_all()?;
-    let mut command = Command::new(&options.ffmpeg);
+    let mut command = tool_command(&options.ffmpeg);
     command
         .args([
             "-v",
@@ -303,6 +435,57 @@ pub(super) async fn encode_ab(
         .arg(temp.path())
         .args(["-c:a", "libmp3lame", "-b:a", "112k", "-f", "mp3", "pipe:1"]);
     Ok(run(command, options).await?.stdout)
+}
+
+pub(super) async fn integrated_lufs(
+    path: &Path,
+    stream: u32,
+    options: &CalibrationOptions,
+) -> Result<Option<f64>, CalibrationError> {
+    let key = (FileVersion::read(path)?, Tool::new(&options.ffmpeg), stream);
+    let value = INTEGRATED
+        .get(key.clone(), async {
+            let mut command = tool_command(&key.1.path);
+            command
+                .args([
+                    "-v",
+                    "error",
+                    "-nostdin",
+                    "-protocol_whitelist",
+                    "file",
+                    "-i",
+                ])
+                .arg(&key.0.path)
+                .arg("-map")
+                .arg(format!("0:{stream}"))
+                .args([
+                    "-vn",
+                    "-sn",
+                    "-dn",
+                    "-af",
+                    "ebur128=metadata=1,ametadata=print:file=-",
+                    "-f",
+                    "null",
+                    "-",
+                ]);
+            let output = run(command, options).await?;
+            Ok::<_, CalibrationError>(parse_integrated(&String::from_utf8_lossy(&output.stdout)))
+        })
+        .await?;
+    Ok(*value)
+}
+
+type AudioKey = (FileVersion, Tool, u32);
+static INTEGRATED: Cache<AudioKey, Option<f64>> = Cache::new(192, usize::MAX, |_| 1);
+
+fn parse_integrated(metadata: &str) -> Option<f64> {
+    metadata.lines().rev().find_map(|line| {
+        let value = line.trim().strip_prefix("lavfi.r128.I=")?;
+        value
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v > -60.0)
+    })
 }
 
 pub(super) async fn run(
@@ -344,6 +527,7 @@ pub(super) fn publish(path: &Path, bytes: &[u8]) -> io::Result<()> {
         tempfile::NamedTempFile::new_in(path.parent().unwrap_or_else(|| Path::new(".")))?;
     file.write_all(bytes)?;
     file.as_file().sync_all()?;
-    file.persist(path).map_err(|error| error.error)?;
+    let temp_path = file.into_temp_path();
+    temp_path.persist(path).map_err(|error| error.error)?;
     Ok(())
 }

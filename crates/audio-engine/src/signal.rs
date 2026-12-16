@@ -21,7 +21,20 @@ pub(super) fn window_lag(
     donor: &[i16],
     method: CorrelationMethod,
 ) -> Option<Peak> {
-    lag(reference, donor, method).or_else(|| {
+    window_lag_with(reference, donor, method, false)
+}
+
+pub(super) fn voiceover_window_lag(reference: &[i16], donor: &[i16]) -> Option<Peak> {
+    window_lag_with(reference, donor, CorrelationMethod::JapaneseWaveform, true)
+}
+
+fn window_lag_with(
+    reference: &[i16],
+    donor: &[i16],
+    method: CorrelationMethod,
+    voiceover: bool,
+) -> Option<Peak> {
+    lag_with(reference, donor, method, voiceover).or_else(|| {
         let length = SAMPLE_RATE * 5 / 4;
         if method != CorrelationMethod::JapaneseWaveform || reference.len() <= length {
             return None;
@@ -31,12 +44,22 @@ pub(super) fn window_lag(
         let prefix = (reference.len() - length) / 2;
         let suffix = reference.len() - prefix - length;
         let donor = donor.get(prefix..donor.len().checked_sub(suffix)?)?;
-        lag(&reference[prefix..prefix + length], donor, method)
+        lag_with(&reference[prefix..prefix + length], donor, method, voiceover)
     })
 }
 
 /// Finds the donor-window position of the start of the reference window.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn lag(reference: &[i16], donor: &[i16], method: CorrelationMethod) -> Option<Peak> {
+    lag_with(reference, donor, method, false)
+}
+
+fn lag_with(
+    reference: &[i16],
+    donor: &[i16],
+    method: CorrelationMethod,
+    voiceover: bool,
+) -> Option<Peak> {
     let (reference, donor, step, min_score, prominence) = match method {
         CorrelationMethod::JapaneseWaveform => {
             (waveform(reference), waveform(donor), 1, 0.38, 0.06)
@@ -113,7 +136,12 @@ pub(super) fn lag(reference: &[i16], donor: &[i16], method: CorrelationMethod) -
         .filter(|(i, _)| i.abs_diff(index) > guard)
         .map(|(_, score)| *score)
         .fold(0.0, f64::max);
-    if best < min_score || best - runner_up < prominence {
+    let standard_match = best >= min_score && best - runner_up >= prominence;
+    // Voice-over tracks keep attenuated Japanese audio under Russian speech,
+    // giving a lower absolute correlation that still spikes sharply above noise.
+    let voiceover_match =
+        voiceover && best >= 0.08 && best - runner_up >= 0.05 && best >= runner_up * 3.0;
+    if !standard_match && !voiceover_match {
         return None;
     }
     let adjustment = if index > 0 && index + 1 < scores.len() {

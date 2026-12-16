@@ -4,19 +4,24 @@ use std::{
     collections::BTreeMap,
     io,
     path::{Path, PathBuf},
+    sync::{Arc, OnceLock, RwLock},
     time::Duration,
 };
 
 use core_types::{
-    AudioOffsetReport, AudioOffsetSample, Edl, EdlSegmentKind, QaIssue, QaVerdict, StageQa,
+    AppSettings, AudioOffsetReport, AudioOffsetSample, Edl, EdlSegmentKind, QaIssue, QaVerdict,
+    StageQa,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::fs;
 
 pub mod assembly;
-mod media;
+pub mod healing;
+pub mod media;
 pub mod safe_cut;
+pub mod transcription;
+pub mod vocal_separation;
 mod signal;
 
 pub use signal::CorrelationMethod;
@@ -30,6 +35,122 @@ const WINDOW_MS: u64 = 6_000;
 const SEARCH_MS: f64 = 2_000.0;
 const AB_MS: u64 = 10_000;
 const DRIFT_THRESHOLD_MS: f64 = 60.0;
+const TARGET_SAMPLES: usize = 5;
+const MAX_CALIBRATION_ATTEMPTS: usize = 24;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum InferenceDevice {
+    Auto,
+    Cuda,
+    DirectMl,
+    Cpu,
+}
+
+impl InferenceDevice {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "cuda" => Self::Cuda,
+            "directml" => Self::DirectMl,
+            "cpu" => Self::Cpu,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Cuda => "cuda",
+            Self::DirectMl => "directml",
+            Self::Cpu => "cpu",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RuntimeSettings {
+    pub inference_device: InferenceDevice,
+    pub render_threads: usize,
+    pub pcm_cache_max_mb: usize,
+    pub generate_telegram_mp4: bool,
+}
+
+impl Default for RuntimeSettings {
+    fn default() -> Self {
+        Self::from_app_settings(&AppSettings::default())
+    }
+}
+
+impl RuntimeSettings {
+    pub fn from_app_settings(settings: &AppSettings) -> Self {
+        let normalized = settings.normalized();
+        Self {
+            inference_device: InferenceDevice::parse(&normalized.inference_device),
+            render_threads: normalized.render_threads,
+            pcm_cache_max_mb: normalized.pcm_cache_max_mb,
+            generate_telegram_mp4: normalized.generate_telegram_mp4,
+        }
+    }
+}
+
+fn runtime_store() -> &'static RwLock<RuntimeSettings> {
+    static STORE: OnceLock<RwLock<RuntimeSettings>> = OnceLock::new();
+    STORE.get_or_init(|| RwLock::new(RuntimeSettings::default()))
+}
+
+/// Applies runtime settings (inference provider, render workers, PCM budget) process-wide.
+pub fn apply_runtime_settings(settings: &AppSettings) {
+    let next = RuntimeSettings::from_app_settings(settings);
+    if let Ok(mut guard) = runtime_store().write() {
+        *guard = next;
+    }
+}
+
+pub fn runtime_settings() -> RuntimeSettings {
+    runtime_store()
+        .read()
+        .map(|guard| guard.clone())
+        .unwrap_or_default()
+}
+
+pub fn effective_render_threads() -> usize {
+    let configured = runtime_settings().render_threads;
+    if configured == 0 {
+        std::thread::available_parallelism()
+            .map_or(1, |count| count.get().min(10))
+            .max(1)
+    } else {
+        configured.clamp(1, 64)
+    }
+}
+
+pub fn pcm_cache_budget_bytes() -> usize {
+    runtime_settings()
+        .pcm_cache_max_mb
+        .clamp(256, 65_536)
+        .saturating_mul(1024 * 1024)
+}
+
+pub(crate) fn render_thread_pool() -> io::Result<Arc<rayon::ThreadPool>> {
+    type Pools = BTreeMap<usize, Arc<rayon::ThreadPool>>;
+    static POOLS: OnceLock<std::sync::Mutex<Pools>> = OnceLock::new();
+    let threads = effective_render_threads();
+    let mut guard = POOLS
+        .get_or_init(|| std::sync::Mutex::new(BTreeMap::new()))
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if let Some(pool) = guard.get(&threads) {
+        return Ok(Arc::clone(pool));
+    }
+    let pool = Arc::new(
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|index| format!("audio-render-{index}"))
+            .build()
+            .map_err(io::Error::other)?,
+    );
+    guard.insert(threads, Arc::clone(&pool));
+    Ok(pool)
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DonorStreams {
@@ -156,9 +277,9 @@ pub async fn calibrate(
     output_dir: impl AsRef<Path>,
     options: &CalibrationOptions,
 ) -> Result<CalibrationReport, CalibrationError> {
-    let (windows, end_ms) = windows(edl)?;
-    if windows.len() < 3 {
-        return Err(CalibrationError::InsufficientSamples(windows.len()));
+    let (candidates, populated_thirds, end_ms) = candidate_windows(edl)?;
+    if candidates.len() < 3 {
+        return Err(CalibrationError::InsufficientSamples(candidates.len()));
     }
     let output_dir = output_dir.as_ref();
     fs::create_dir_all(output_dir).await?;
@@ -183,8 +304,9 @@ pub async fn calibrate(
     let jp = reference.reference(&one_pace, options.reference_japanese_stream)?;
     let mut donors = BTreeMap::new();
     let mut accepted = Vec::new();
-    let mut issues = Vec::new();
-    for window in windows {
+    let mut failed_times = Vec::new();
+    let mut covered_thirds = [false; 3];
+    for window in candidates.into_iter().take(MAX_CALIBRATION_ATTEMPTS) {
         let path = window.segment.path;
         if !donors.contains_key(path) {
             let absolute = std::path::absolute(path)?;
@@ -219,6 +341,10 @@ pub async fn calibrate(
         if let Some((peak, method, stream_index)) =
             measure(&ref_pcm, donor, window, options).await?
         {
+            if end_ms > 0 {
+                let third = ((u128::from(window.time()) * 3) / u128::from(end_ms)).min(2) as usize;
+                covered_thirds[third] = true;
+            }
             accepted.push(Accepted {
                 window,
                 sample: AudioOffsetSample {
@@ -233,16 +359,28 @@ pub async fn calibrate(
                     correlation: peak.score,
                 },
             });
+            if accepted.len() >= TARGET_SAMPLES
+                && (0..3).all(|i| !populated_thirds[i] || covered_thirds[i])
+            {
+                break;
+            }
         } else {
-            issues.push(issue(
-                "unreliable_lag",
-                "No distinct correlation peak in this calibration window",
-                Some(window.time()),
-            ));
+            failed_times.push(window.time());
         }
     }
     if accepted.len() < 3 {
         return Err(CalibrationError::InsufficientSamples(accepted.len()));
+    }
+    accepted.sort_by_key(|entry| entry.window.time());
+    let mut issues = Vec::new();
+    if accepted.len() < TARGET_SAMPLES {
+        for timestamp_ms in failed_times {
+            issues.push(issue(
+                "unreliable_lag",
+                "No distinct correlation peak in this calibration window",
+                Some(timestamp_ms),
+            ));
+        }
     }
     let points: Vec<_> = accepted.iter().map(|entry| entry.sample.clone()).collect();
     let model = fit(&points, end_ms)?;
@@ -340,7 +478,21 @@ pub async fn calibrate(
     Ok(report)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn windows(edl: &Edl) -> Result<(Vec<Window<'_>>, u64), CalibrationError> {
+    let (mut selected, _, last) = build_windows(edl, Some(TARGET_SAMPLES))?;
+    selected.sort_by_key(|window| window.time());
+    Ok((selected, last))
+}
+
+fn candidate_windows(edl: &Edl) -> Result<(Vec<Window<'_>>, [bool; 3], u64), CalibrationError> {
+    build_windows(edl, None)
+}
+
+fn build_windows(
+    edl: &Edl,
+    limit: Option<usize>,
+) -> Result<(Vec<Window<'_>>, [bool; 3], u64), CalibrationError> {
     let mut last = 0;
     let mut segments = Vec::new();
     for entry in &edl.segments {
@@ -372,6 +524,14 @@ fn windows(edl: &Edl) -> Result<(Vec<Window<'_>>, u64), CalibrationError> {
             if *confidence >= MIN_CONFIDENCE && segment.duration() >= MIN_WINDOW_MS {
                 segments.push(segment);
             }
+        }
+    }
+    let mut populated_thirds = [false; 3];
+    if last > 0 {
+        for segment in &segments {
+            let center = segment.dst_start + segment.duration() / 2;
+            let third = ((u128::from(center) * 3) / u128::from(last)).min(2) as usize;
+            populated_thirds[third] = true;
         }
     }
     let mut selected = Vec::<Window<'_>>::new();
@@ -411,7 +571,7 @@ fn windows(edl: &Edl) -> Result<(Vec<Window<'_>>, u64), CalibrationError> {
             .then_with(|| b.confidence.total_cmp(&a.confidence))
     });
     for segment in segments {
-        if selected.len() == 5 {
+        if limit.is_some_and(|max| selected.len() == max) {
             break;
         }
         if !used(&selected, segment) {
@@ -421,8 +581,7 @@ fn windows(edl: &Edl) -> Result<(Vec<Window<'_>>, u64), CalibrationError> {
             ));
         }
     }
-    selected.sort_by_key(|window| window.time());
-    Ok((selected, last))
+    Ok((selected, populated_thirds, last))
 }
 
 fn centered_window(segment: Segment<'_>, target: u64) -> Window<'_> {
@@ -449,42 +608,72 @@ async fn measure(
     if duration <= 0.0 || duration > 30_000.0 {
         return Ok(None);
     }
-    for (method, track) in [
-        (CorrelationMethod::JapaneseWaveform, donor.japanese),
-        (CorrelationMethod::RussianEnvelope, Some(donor.russian)),
-    ] {
-        if let Some(track) = track {
-            let donor_pcm = match media::decode(
-                &donor.path,
-                donor.origin_ms,
-                track,
-                donor_start,
-                duration,
-                options,
-            )
-            .await
-            {
-                Ok(pcm) => pcm,
-                Err(_) if method == CorrelationMethod::JapaneseWaveform => continue,
-                Err(error) => return Err(error),
-            };
-            let normalized: Vec<_> = (0..(donor_pcm.len() as f64 / ratio)
-                .floor()
-                .min((SAMPLE_RATE * 30) as f64) as usize)
-                .map(|i| interpolate(&donor_pcm, i as f64 * ratio))
-                .collect();
-            let reference = reference.to_vec();
-            let peak = tokio::task::spawn_blocking(move || {
-                signal::window_lag(&reference, &normalized, method)
-            })
-            .await
-            .map_err(io::Error::other)?;
-            if let Some(peak) = peak {
-                let delay_ms = donor_start - nominal + peak.delay_ms * ratio;
-                if delay_ms.abs() <= SEARCH_MS + 0.01 {
-                    return Ok(Some((signal::Peak { delay_ms, ..peak }, method, track)));
-                }
+    let resample = |donor_pcm: Vec<i16>| -> Vec<i16> {
+        (0..(donor_pcm.len() as f64 / ratio)
+            .floor()
+            .min((SAMPLE_RATE * 30) as f64) as usize)
+            .map(|i| interpolate(&donor_pcm, i as f64 * ratio))
+            .collect()
+    };
+    if let Some(jp_track) = donor.japanese
+        && let Ok(donor_pcm) = media::decode(
+            &donor.path,
+            donor.origin_ms,
+            jp_track,
+            donor_start,
+            duration,
+            options,
+        )
+        .await
+    {
+        let normalized = resample(donor_pcm);
+        let reference = reference.to_vec();
+        let peak = tokio::task::spawn_blocking(move || {
+            signal::window_lag(&reference, &normalized, CorrelationMethod::JapaneseWaveform)
+        })
+        .await
+        .map_err(io::Error::other)?;
+        if let Some(peak) = peak {
+            let delay_ms = donor_start - nominal + peak.delay_ms * ratio;
+            if delay_ms.abs() <= SEARCH_MS + 0.01 {
+                return Ok(Some((
+                    signal::Peak { delay_ms, ..peak },
+                    CorrelationMethod::JapaneseWaveform,
+                    jp_track,
+                )));
             }
+        }
+    }
+
+    let donor_pcm = media::decode(
+        &donor.path,
+        donor.origin_ms,
+        donor.russian,
+        donor_start,
+        duration,
+        options,
+    )
+    .await?;
+    let normalized = resample(donor_pcm);
+    let reference = reference.to_vec();
+    let peak = tokio::task::spawn_blocking(move || {
+        signal::voiceover_window_lag(&reference, &normalized)
+            .map(|peak| (peak, CorrelationMethod::JapaneseWaveform))
+            .or_else(|| {
+                signal::window_lag(&reference, &normalized, CorrelationMethod::RussianEnvelope)
+                    .map(|peak| (peak, CorrelationMethod::RussianEnvelope))
+            })
+    })
+    .await
+    .map_err(io::Error::other)?;
+    if let Some((peak, method)) = peak {
+        let delay_ms = donor_start - nominal + peak.delay_ms * ratio;
+        if delay_ms.abs() <= SEARCH_MS + 0.01 {
+            return Ok(Some((
+                signal::Peak { delay_ms, ..peak },
+                method,
+                donor.russian,
+            )));
         }
     }
     Ok(None)

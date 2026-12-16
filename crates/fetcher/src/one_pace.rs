@@ -1,8 +1,13 @@
-use std::{collections::BTreeMap, future::Future};
+use std::{
+    collections::BTreeMap,
+    future::Future,
+    sync::{Arc, OnceLock},
+};
 
 use reqwest::{Client, Url};
 use serde::Deserialize;
 use thiserror::Error;
+use tokio::sync::Mutex;
 
 const DEFAULT_ARCHIVE_URL: &str =
     "https://raw.githubusercontent.com/jasanpreetn9/onepace-metadata/main/data/episodes.json";
@@ -59,15 +64,53 @@ impl OnePaceArchive {
 
 impl OnePaceProvider for OnePaceArchive {
     async fn releases(&self, episode_id: &str) -> Result<Vec<OnePaceRelease>, ProviderError> {
-        let body = self
-            .client
-            .get(&self.archive_url)
-            .send()
-            .await?
-            .error_for_status()?
-            .bytes()
-            .await?;
-        parse_archive(&body, episode_id)
+        static CACHE: OnceLock<Mutex<BTreeMap<String, Arc<BTreeMap<String, Vec<OnePaceRelease>>>>>> =
+            OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+        if let Some(index) = cache.lock().await.get(&self.archive_url).cloned() {
+            return Ok(index.get(episode_id).cloned().unwrap_or_default());
+        }
+
+        let mut attempt = 0_u32;
+        let body = loop {
+            attempt += 1;
+            let fetched = async {
+                self.client
+                    .get(&self.archive_url)
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .bytes()
+                    .await
+            }
+            .await;
+            match fetched {
+                Ok(bytes) => break bytes,
+                Err(error) if attempt < crate::ATTEMPTS && crate::retryable(&error) => {
+                    tracing::debug!(attempt, %error, "Retrying One Pace episode archive request");
+                    tokio::time::sleep(crate::RETRY_DELAY * attempt).await;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        };
+
+        let archive: BTreeMap<String, ArchiveEntry> = serde_json::from_slice(&body)?;
+        let mut by_episode: BTreeMap<String, Vec<OnePaceRelease>> = BTreeMap::new();
+        for (key, entry) in archive {
+            let ep_id = entry.episode_id.clone();
+            if let Some(release) = release_from_entry(key, entry) {
+                by_episode.entry(ep_id).or_default().push(release);
+            }
+        }
+        for releases in by_episode.values_mut() {
+            *releases = rank_and_deduplicate(std::mem::take(releases));
+        }
+        let shared = Arc::new(by_episode);
+        cache
+            .lock()
+            .await
+            .insert(self.archive_url.clone(), Arc::clone(&shared));
+        Ok(shared.get(episode_id).cloned().unwrap_or_default())
     }
 }
 
@@ -91,6 +134,7 @@ struct ArchiveFile {
     subtitle_codecs: Vec<String>,
 }
 
+#[cfg(test)]
 fn parse_archive(body: &[u8], episode_id: &str) -> Result<Vec<OnePaceRelease>, ProviderError> {
     let archive: BTreeMap<String, ArchiveEntry> = serde_json::from_slice(body)?;
     let releases = archive

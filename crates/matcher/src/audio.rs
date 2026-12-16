@@ -109,7 +109,21 @@ pub(crate) async fn analyze(
             preview_path,
         });
     }
-    let (donor_japanese_stream, donor_russian_stream) = classify(&donor_tracks);
+    let (mut donor_japanese_stream, mut donor_russian_stream) = classify(&donor_tracks);
+    if let Some(index) = options.donor_ru_stream {
+        donor_russian_stream = donor_tracks
+            .iter()
+            .find(|track| track.stream_index == index)
+            .map(|track| track.stream_index);
+        if donor_russian_stream.is_none() {
+            issues.push(issue(
+                "invalid_donor_track",
+                format!("Selected Russian donor stream {index} is missing"),
+            ));
+        } else if donor_japanese_stream == donor_russian_stream {
+            donor_japanese_stream = None;
+        }
+    }
     AudioSelection {
         reference_japanese_stream,
         donor_japanese_stream,
@@ -152,7 +166,8 @@ fn reference_stream(probe: &MediaProbe, override_index: Option<u32>) -> Option<u
     match japanese.as_slice() {
         [only] => Some(only.index),
         [] => match all.as_slice() {
-            [only] if language(only.language.as_deref()) == Language::Unknown => Some(only.index),
+            // Fan muxes with a single audio track often retain a default `"eng"` tag on Japanese audio.
+            [only] if language(only.language.as_deref()) != Language::Russian => Some(only.index),
             _ => None,
         },
         _ => unique_default(&japanese),
@@ -389,4 +404,42 @@ fn prefix_energy(samples: &[f64]) -> Vec<f64> {
             Some(*sum)
         }))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn audio_stream(index: u32, language: Option<&str>, is_default: bool) -> MediaStream {
+        MediaStream {
+            index,
+            kind: "audio".into(),
+            codec: Some("aac".into()),
+            language: language.map(str::to_string),
+            channels: Some(2),
+            sample_rate_hz: Some(48_000),
+            is_default,
+            timing: None,
+        }
+    }
+
+    #[test]
+    fn single_eng_tagged_reference_track_is_selected_when_unique() {
+        let probe = MediaProbe {
+            path: PathBuf::from("ep10.mkv"),
+            container: Some("matroska".into()),
+            duration_secs: Some(1200.0),
+            fps: Some(25.0),
+            integrity_ok: true,
+            needs_cfr_retime: false,
+            streams: vec![audio_stream(1, Some("eng"), true)],
+        };
+        assert_eq!(reference_stream(&probe, None), Some(1));
+
+        let russian = MediaProbe {
+            streams: vec![audio_stream(1, Some("rus"), true)],
+            ..probe
+        };
+        assert_eq!(reference_stream(&russian, None), None);
+    }
 }

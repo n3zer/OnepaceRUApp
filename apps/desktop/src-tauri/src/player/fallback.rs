@@ -316,7 +316,7 @@ pub(super) async fn prepare(
 }
 
 async fn probe_media(path: &Path) -> Result<ProbeOutput> {
-    let mut cmd = Command::new("ffprobe");
+    let mut cmd = Command::new(crate::settings::resolve_tool_executable("ffprobe"));
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000);
     cmd.args([
@@ -336,7 +336,7 @@ async fn probe_media(path: &Path) -> Result<ProbeOutput> {
 }
 
 fn ffmpeg_command() -> Command {
-    let mut cmd = Command::new("ffmpeg");
+    let mut cmd = Command::new(crate::settings::resolve_tool_executable("ffmpeg"));
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000);
     cmd.args(["-v", "error", "-nostdin", "-y", "-protocol_whitelist", "file"]);

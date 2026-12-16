@@ -3,14 +3,23 @@ use std::{
     io::{self, BufRead, BufReader, Write},
     path::Path,
     process::{Output, Stdio},
+    sync::Arc,
 };
 
+use audio_engine::{
+    CalibrationOptions,
+    media::{
+        EbuTrack, Pcm,
+        cache::{Cache, FileVersion, Tool},
+        ebu_track, stream_metadata, tool_command,
+    },
+};
 use core_types::QaIssue;
-use serde::Deserialize;
 use tokio::{process::Command, time};
 
 use super::{AuditError, AuditOptions, issue};
 
+#[derive(Clone)]
 pub(super) struct Probe {
     pub russian: u32,
     pub russian_ms: f64,
@@ -18,36 +27,43 @@ pub(super) struct Probe {
     pub video_ms: f64,
 }
 
-#[derive(Deserialize)]
-struct Streams {
-    streams: Vec<Stream>,
-    format: Format,
+fn media_options(options: &AuditOptions) -> CalibrationOptions {
+    CalibrationOptions {
+        ffmpeg: options.ffmpeg.clone(),
+        ffprobe: options.ffprobe.clone(),
+        watchdog: options.watchdog,
+        ..CalibrationOptions::default()
+    }
 }
 
-#[derive(Deserialize)]
-struct Format {
-    start_time: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct Stream {
-    index: u32,
-    codec_type: String,
-    #[serde(default)]
-    disposition: Disposition,
-    #[serde(default)]
-    tags: std::collections::BTreeMap<String, String>,
-}
-
-#[derive(Default, Deserialize)]
-struct Disposition {
-    #[serde(default)]
-    default: u8,
-    #[serde(default)]
-    attached_pic: u8,
+fn media_error(error: audio_engine::CalibrationError) -> AuditError {
+    AuditError::Tool {
+        program: "FFmpeg analysis".into(),
+        details: error.to_string(),
+    }
 }
 
 pub(super) async fn inspect(
+    path: &Path,
+    work: &Path,
+    options: &AuditOptions,
+) -> Result<Result<Probe, QaIssue>, AuditError> {
+    type InspectKey = (FileVersion, Tool, Tool);
+    static INSPECTIONS: Cache<InspectKey, Result<Probe, QaIssue>> =
+        Cache::new(32, usize::MAX, |_| 1);
+    let key = (
+        FileVersion::read(path)?,
+        Tool::new(&options.ffmpeg),
+        Tool::new(&options.ffprobe),
+    );
+    Ok(INSPECTIONS
+        .get(key, inspect_uncached(path, work, options))
+        .await?
+        .as_ref()
+        .clone())
+}
+
+async fn inspect_uncached(
     path: &Path,
     work: &Path,
     options: &AuditOptions,
@@ -72,10 +88,9 @@ pub(super) async fn inspect(
         return Ok(Err(issue("BROKEN_CONTAINER", details, None)));
     }
 
-    let mut command = ffprobe(path, options);
-    command.args(["-show_entries", "stream=index,codec_type:stream_disposition=default,attached_pic:stream_tags=language:format=start_time", "-of", "json"]);
-    let output = checked(command, options).await?;
-    let streams: Streams = serde_json::from_slice(&output.stdout)?;
+    let streams = stream_metadata(path, &media_options(options))
+        .await
+        .map_err(media_error)?;
     let video = streams
         .streams
         .iter()
@@ -149,8 +164,13 @@ pub(super) async fn inspect(
             None,
         )));
     };
-    let origin =
-        number(streams.format.start_time.as_deref()).unwrap_or(video_start.min(audio_start));
+    let origin = number(
+        streams
+            .format
+            .as_ref()
+            .and_then(|format| format.start_time.as_deref()),
+    )
+    .unwrap_or(video_start.min(audio_start));
     if audio_end <= audio_start || video_end <= video_start {
         return Ok(Err(issue(
             "INVALID_DURATION",
@@ -184,10 +204,11 @@ impl PacketBounds {
 pub(super) struct Loudness {
     pub peak: Option<(f64, u64)>,
     frames: Vec<(f64, f64)>,
+    pub audio: Arc<EbuTrack>,
 }
 
 impl Loudness {
-    pub fn jump_at(&self, cut_ms: u64) -> Option<f64> {
+    pub fn jump_at_with_floor(&self, cut_ms: u64, min_lu: Option<f64>) -> Option<f64> {
         // Each frame represents a 100 ms update of a trailing 400 ms
         // window. Exclude windows that overlap the crossfade at the cut.
         let cut = cut_ms as f64;
@@ -204,6 +225,11 @@ impl Loudness {
         if before < 300.0 || before < cut - 300.0 || after > cut + 500.0 {
             return None;
         }
+        if let Some(floor) = min_lu
+            && (pre_lu < floor || post_lu < floor)
+        {
+            return None;
+        }
         Some((pre_lu - post_lu).abs())
     }
 }
@@ -213,26 +239,16 @@ pub(super) async fn scan_loudness(
     russian: u32,
     options: &AuditOptions,
 ) -> Result<Loudness, AuditError> {
-    let mut command = ffmpeg(options);
-    command
-        .arg("-i")
-        .arg(path)
-        .arg("-map")
-        .arg(format!("0:{russian}"))
-        .args([
-            "-af",
-            "ebur128=metadata=1:peak=true,ametadata=print:file=-",
-            "-f",
-            "null",
-            "-",
-        ]);
-    let output = checked(command, options).await?;
+    let audio = ebu_track(path, russian, &media_options(options))
+        .await
+        .map_err(media_error)?;
     let mut loudness = Loudness {
         peak: None,
         frames: Vec::new(),
+        audio,
     };
     let mut time_ms = None;
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
+    for line in loudness.audio.metadata.lines() {
         if line.starts_with("frame:") {
             time_ms = number(
                 line.split_whitespace()
@@ -258,8 +274,7 @@ pub(super) async fn scan_loudness(
 }
 
 pub(super) async fn build_reel(
-    path: &Path,
-    russian: u32,
+    pcm: &Pcm,
     audio_end_ms: u64,
     points: &[u64],
     output: &Path,
@@ -271,28 +286,7 @@ pub(super) async fn build_reel(
     for (index, point) in points.iter().enumerate() {
         let start = point.saturating_sub(2_000);
         let end = point.saturating_add(2_000).min(audio_end_ms);
-        let mut command = ffmpeg(options);
-        command
-            .arg("-ss")
-            .arg(format!("{:.3}", start as f64 / 1000.0))
-            .arg("-i")
-            .arg(path)
-            .arg("-t")
-            .arg(format!("{:.3}", (end - start) as f64 / 1000.0))
-            .arg("-map")
-            .arg(format!("0:{russian}"))
-            .args([
-                "-ar",
-                "24000",
-                "-ac",
-                "1",
-                "-c:a",
-                "pcm_s16le",
-                "-f",
-                "s16le",
-                "pipe:1",
-            ]);
-        let audio = checked(command, options).await?.stdout;
+        let audio = pcm.window_ms(start, end);
         if audio.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -310,7 +304,11 @@ pub(super) async fn build_reel(
                 raw.write_all(&((tone * envelope * 5_000.0) as i16).to_le_bytes())?;
             }
         }
-        raw.write_all(&audio)?;
+        let pcm_le: Vec<_> = audio
+            .iter()
+            .flat_map(|sample| ((sample * 32768.0).round() as i16).to_le_bytes())
+            .collect();
+        raw.write_all(&pcm_le)?;
     }
     raw.flush()?;
     let mut command = ffmpeg(options);
@@ -324,7 +322,7 @@ pub(super) async fn build_reel(
 }
 
 fn ffmpeg(options: &AuditOptions) -> Command {
-    let mut command = Command::new(&options.ffmpeg);
+    let mut command = tool_command(&options.ffmpeg);
     command.args([
         "-v",
         "error",
@@ -337,7 +335,7 @@ fn ffmpeg(options: &AuditOptions) -> Command {
 }
 
 fn ffprobe(path: &Path, options: &AuditOptions) -> Command {
-    let mut command = Command::new(&options.ffprobe);
+    let mut command = tool_command(&options.ffprobe);
     command
         .args(["-v", "error", "-protocol_whitelist", "file", "-i"])
         .arg(path);
