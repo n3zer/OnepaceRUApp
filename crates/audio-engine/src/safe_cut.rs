@@ -1125,6 +1125,7 @@ mod tests {
                 matched(0..1_000, 0, None),
                 matched(1_000..2_000, 1_000, None),
             ],
+            ..Default::default()
         };
         for segment in &mut edl.segments {
             if let EdlSegmentKind::Match { donor_file, .. } = &mut segment.kind {
@@ -1270,7 +1271,11 @@ mod tests {
         assert_eq!(segments[3].track, 0);
         assert!(segments[0].fade_out_ms > segments[1].fade_in_ms);
         assert!(segments[1].fade_out_ms > segments[2].fade_in_ms);
-        validate(&Edl { segments }).unwrap();
+        validate(&Edl {
+            segments,
+            ..Default::default()
+        })
+        .unwrap();
     }
 
     #[test]
@@ -1302,6 +1307,7 @@ mod tests {
         assert!(left.fade_out_ms > right.fade_in_ms);
         validate(&Edl {
             segments: vec![left, right],
+            ..Default::default()
         })
         .unwrap();
     }

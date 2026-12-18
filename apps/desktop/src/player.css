@@ -45,7 +45,7 @@
 .player-volume { width: 67px; accent-color: var(--mint); }
 .player-selects { min-width: 0; flex-wrap: wrap; gap: 8px; }
 .player-selects label { display: flex; flex-direction: column; gap: 3px; color: var(--secondary); font-size: 10px; font-weight: 800; }
-.player-selects select { max-width: 157px; min-height: 29px; padding: 0 7px; border: 1px solid #303d4d; border-radius: 5px; background: #101721; color: var(--text); font-size: 11px; font-weight: 740; }
+.player-selects select { max-width: 175px; min-height: 29px; padding: 0 7px; border: 1px solid #303d4d; border-radius: 5px; background: #101721; color: var(--text); font-size: 11px; font-weight: 740; color-scheme: dark; }
 .player-selects select:disabled { opacity: .55; }
 
 .player-title-block { min-width: 0; flex: 1; }

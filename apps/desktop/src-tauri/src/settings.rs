@@ -5,9 +5,10 @@ use std::{
 };
 
 use anyhow::{Context, Result};
+use audio_engine::donor_resolver::ExtendedAppSettings;
 use core_types::{AppSettings, EpisodeCatalogEntry};
 use serde::Serialize;
-use tauri::{AppHandle, Manager, State, WebviewWindow};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 
 const DEFAULT_SETTINGS_FILE: &str = "settings.json";
 const KIM_VOCAL_FILE: &str = "Kim_Vocal_2.weights-fp16-v1.onnx";
@@ -17,22 +18,42 @@ pub(crate) struct SettingsManager {
     pub settings_path: PathBuf,
     pub data_root: PathBuf,
     pub portable_mode: bool,
-    current: RwLock<AppSettings>,
+    current: RwLock<ExtendedAppSettings>,
 }
 
-static GLOBAL_PATHS: OnceLock<RwLock<(PathBuf, AppSettings)>> = OnceLock::new();
+static GLOBAL_PATHS: OnceLock<RwLock<(PathBuf, ExtendedAppSettings)>> = OnceLock::new();
 
-fn global_store() -> &'static RwLock<(PathBuf, AppSettings)> {
-    GLOBAL_PATHS.get_or_init(|| RwLock::new((PathBuf::from("."), AppSettings::default())))
+fn global_store() -> &'static RwLock<(PathBuf, ExtendedAppSettings)> {
+    GLOBAL_PATHS.get_or_init(|| RwLock::new((PathBuf::from("."), ExtendedAppSettings::default())))
 }
 
-pub(crate) fn update_global_settings(data_root: &Path, settings: &AppSettings) {
-    let normalized = settings.normalized();
-    audio_engine::apply_runtime_settings(&normalized);
+fn normalize_extended(mut settings: ExtendedAppSettings) -> ExtendedAppSettings {
+    settings.core = settings.core.normalized();
+    if settings.donor_cache_dir.trim().is_empty() {
+        settings.donor_cache_dir = "cache/donors".into();
+    }
+    if settings
+        .donor_catalog_url
+        .as_deref()
+        .is_some_and(|s| s.trim().is_empty())
+    {
+        settings.donor_catalog_url = None;
+    }
+    settings
+}
+
+pub(crate) fn update_global_settings(data_root: &Path, settings: &ExtendedAppSettings) {
+    let normalized = normalize_extended(settings.clone());
+    let mut resolved_runtime = normalized.core.clone();
+    resolved_runtime.models_dir = resolve_models_dir(data_root, &resolved_runtime)
+        .to_string_lossy()
+        .into_owned();
+    audio_engine::apply_runtime_settings(&resolved_runtime);
+    audio_engine::donor_resolver::apply_settings_env(data_root, &normalized);
     if let Ok(mut guard) = global_store().write() {
         *guard = (data_root.to_owned(), normalized.clone());
     }
-    sync_tool_env(data_root, &normalized);
+    sync_tool_env(data_root, &normalized.core);
 }
 
 fn sync_tool_env(data_root: &Path, settings: &AppSettings) {
@@ -54,14 +75,14 @@ fn sync_tool_env(data_root: &Path, settings: &AppSettings) {
 pub(crate) fn active_settings() -> AppSettings {
     global_store()
         .read()
-        .map(|guard| guard.1.clone())
+        .map(|guard| guard.1.core.clone())
         .unwrap_or_default()
 }
 
 pub(crate) fn resolve_tool_executable(tool: &str) -> PathBuf {
     let (root, settings) = global_store()
         .read()
-        .map(|guard| (guard.0.clone(), guard.1.clone()))
+        .map(|guard| (guard.0.clone(), guard.1.core.clone()))
         .unwrap_or_else(|_| (PathBuf::from("."), AppSettings::default()));
     let configured = match tool {
         "ffmpeg" => settings.ffmpeg_path.as_str(),
@@ -128,19 +149,6 @@ pub(crate) fn resolve_path_from(base: &Path, raw: &str) -> PathBuf {
 
 pub(crate) fn resolve_models_dir(data_root: &Path, settings: &AppSettings) -> PathBuf {
     let trimmed = settings.models_dir.trim();
-    if !trimmed.is_empty() && trimmed != "models" {
-        return resolve_path_from(data_root, trimmed);
-    }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(exe_dir) = exe.parent()
-    {
-        for sub in ["models", "resources/models"] {
-            let candidate = exe_dir.join(sub);
-            if candidate.is_dir() {
-                return candidate;
-            }
-        }
-    }
     resolve_path_from(data_root, if trimmed.is_empty() { "models" } else { trimmed })
 }
 
@@ -164,12 +172,11 @@ pub(crate) fn resolve_settings_location(
         && let Some(exe_dir) = exe.parent()
     {
         let portable = exe_dir.join(DEFAULT_SETTINGS_FILE);
-        let portable_bundled = exe_dir.join("models").is_dir()
-            || exe_dir.join(format!("ffmpeg{}", std::env::consts::EXE_SUFFIX)).is_file();
+        // Never treat read-only Program Files directories as portable writable storage.
         if portable.is_file() && is_dir_writable(exe_dir) {
             return (portable, true);
         }
-        if !is_cargo_target_dir(exe_dir) && (portable_bundled || is_dir_writable(exe_dir)) {
+        if !is_cargo_target_dir(exe_dir) && is_dir_writable(exe_dir) {
             return (portable, true);
         }
     }
@@ -177,7 +184,9 @@ pub(crate) fn resolve_settings_location(
     if root_settings.is_file() || crate::workspace_root().is_some() {
         return (root_settings, false);
     }
-    if let Ok(app_data) = app.path().app_data_dir() {
+    if !is_dir_writable(data_root)
+        && let Ok(app_data) = app.path().app_local_data_dir()
+    {
         return (app_data.join(DEFAULT_SETTINGS_FILE), false);
     }
     (root_settings, false)
@@ -189,27 +198,28 @@ impl SettingsManager {
         let mut settings = if settings_path.is_file() {
             let bytes = fs::read(&settings_path)
                 .with_context(|| format!("Could not read {}", settings_path.display()))?;
-            serde_json::from_slice::<AppSettings>(&bytes)
-                .unwrap_or_default()
-                .normalized()
+            normalize_extended(serde_json::from_slice::<ExtendedAppSettings>(&bytes).unwrap_or_default())
         } else {
-            AppSettings::default()
+            ExtendedAppSettings::default()
         };
-        if settings.ffmpeg_path.is_empty() {
+        if settings.core.ffmpeg_path.is_empty() {
             let detected = resolve_configured_tool(data_root, "", "ffmpeg");
             if detected.is_file() {
-                settings.ffmpeg_path = detected.to_string_lossy().into_owned();
+                settings.core.ffmpeg_path = detected.to_string_lossy().into_owned();
             }
         }
-        if settings.ffprobe_path.is_empty() {
+        if settings.core.ffprobe_path.is_empty() {
             let detected = resolve_configured_tool(data_root, "", "ffprobe");
             if detected.is_file() {
-                settings.ffprobe_path = detected.to_string_lossy().into_owned();
+                settings.core.ffprobe_path = detected.to_string_lossy().into_owned();
             }
         }
-        let models = resolve_models_dir(data_root, &settings);
-        if settings.models_dir == "models" && models != data_root.join("models") && models.is_dir() {
-            settings.models_dir = models.to_string_lossy().into_owned();
+        let models = resolve_models_dir(data_root, &settings.core);
+        if settings.core.models_dir == "models"
+            && models != data_root.join("models")
+            && models.is_dir()
+        {
+            settings.core.models_dir = models.to_string_lossy().into_owned();
         }
         update_global_settings(data_root, &settings);
         if !settings_path.is_file() {
@@ -223,15 +233,19 @@ impl SettingsManager {
         })
     }
 
-    pub fn snapshot(&self) -> AppSettings {
+    pub fn extended_snapshot(&self) -> ExtendedAppSettings {
         self.current
             .read()
             .map(|guard| guard.clone())
             .unwrap_or_default()
     }
 
-    pub fn save(&self, next: AppSettings) -> Result<AppSettings> {
-        let normalized = next.normalized();
+    pub fn snapshot(&self) -> AppSettings {
+        self.extended_snapshot().core
+    }
+
+    pub fn save(&self, next: ExtendedAppSettings) -> Result<ExtendedAppSettings> {
+        let normalized = normalize_extended(next);
         write_settings_file(&self.settings_path, &normalized)?;
         update_global_settings(&self.data_root, &normalized);
         if let Ok(mut guard) = self.current.write() {
@@ -248,12 +262,20 @@ impl SettingsManager {
         resolve_path_from(&self.data_root, &self.snapshot().cache_dir)
     }
 
+    pub fn donor_cache_dir(&self) -> PathBuf {
+        resolve_path_from(&self.data_root, &self.extended_snapshot().donor_cache_dir)
+    }
+
+    pub fn output_dir(&self) -> PathBuf {
+        resolve_path_from(&self.data_root, &self.snapshot().output_dir)
+    }
+
     pub fn models_dir(&self) -> PathBuf {
         resolve_models_dir(&self.data_root, &self.snapshot())
     }
 }
 
-pub(crate) fn write_settings_file(path: &Path, settings: &AppSettings) -> Result<()> {
+pub(crate) fn write_settings_file(path: &Path, settings: &ExtendedAppSettings) -> Result<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
@@ -411,28 +433,36 @@ pub(crate) fn probe_diagnostics(
 }
 
 #[tauri::command]
-pub(crate) async fn get_app_settings(state: State<'_, crate::Dashboard>) -> Result<AppSettings, String> {
-    Ok(state.settings.snapshot())
+pub(crate) async fn get_app_settings(
+    state: State<'_, crate::Dashboard>,
+) -> Result<ExtendedAppSettings, String> {
+    Ok(state.settings.extended_snapshot())
 }
 
 #[tauri::command]
 pub(crate) async fn save_app_settings(
     app: AppHandle,
     state: State<'_, crate::Dashboard>,
-    settings: AppSettings,
-) -> Result<AppSettings, String> {
+    settings: ExtendedAppSettings,
+) -> Result<ExtendedAppSettings, String> {
     let saved = state
         .settings
         .save(settings)
         .map_err(|error| format!("{error:#}"))?;
-    let jobs = resolve_path_from(&state.root, &saved.jobs_dir);
-    let cache = resolve_path_from(&state.root, &saved.cache_dir);
+    let jobs = resolve_path_from(&state.root, &saved.core.jobs_dir);
+    let cache = resolve_path_from(&state.root, &saved.core.cache_dir);
+    let donor_cache = resolve_path_from(&state.root, &saved.donor_cache_dir);
+    let output = resolve_path_from(&state.root, &saved.core.output_dir);
     let _ = fs::create_dir_all(&jobs);
     let _ = fs::create_dir_all(&cache);
+    let _ = fs::create_dir_all(&donor_cache);
+    let _ = fs::create_dir_all(&output);
     let scope = app.asset_protocol_scope();
     let _ = scope.allow_directory(&jobs, true);
     let _ = scope.allow_directory(&cache, true);
-    if let Some(export_dir) = saved.export_library_dir.as_deref() {
+    let _ = scope.allow_directory(&donor_cache, true);
+    let _ = scope.allow_directory(&output, true);
+    if let Some(export_dir) = saved.core.export_library_dir.as_deref() {
         let export = resolve_path_from(&state.root, export_dir);
         let _ = fs::create_dir_all(&export);
         let _ = scope.allow_directory(&export, true);
@@ -443,12 +473,12 @@ pub(crate) async fn save_app_settings(
 #[tauri::command]
 pub(crate) async fn detect_runtime_paths(
     state: State<'_, crate::Dashboard>,
-    settings: Option<AppSettings>,
+    settings: Option<ExtendedAppSettings>,
 ) -> Result<RuntimeDiagnostics, String> {
     let root = state.root.clone();
     let path = state.settings.settings_path.clone();
     let portable = state.settings.portable_mode;
-    let current = state.settings.snapshot();
+    let current = state.settings.extended_snapshot();
     tokio::task::spawn_blocking(move || {
         let snapshot = SettingsManager {
             settings_path: path,
@@ -456,7 +486,7 @@ pub(crate) async fn detect_runtime_paths(
             portable_mode: portable,
             current: RwLock::new(current),
         };
-        probe_diagnostics(&snapshot, settings)
+        probe_diagnostics(&snapshot, settings.map(|ext| ext.core))
     })
     .await
     .map_err(|error| format!("Runtime probe failed: {error}"))
@@ -481,20 +511,40 @@ fn pick_native(window: &WebviewWindow, kind: &str, title: Option<&str>) -> Resul
         .context("Could not inspect window handle")?
         .0;
     if kind.eq_ignore_ascii_case("directory") || kind.eq_ignore_ascii_case("folder") {
-        return pick_directory_win32(hwnd, title.unwrap_or("Select Folder"));
+        return pick_directory_win32(hwnd, title.unwrap_or("Выберите папку"));
+    }
+    if kind.eq_ignore_ascii_case("media") {
+        return pick_media_file_win32(hwnd, title.unwrap_or("Выберите видео или аудиофайл"));
     }
     pick_file_win32(hwnd, title.unwrap_or("Select Executable or File"))
 }
 
 #[cfg(windows)]
+fn pick_media_file_win32(hwnd: *mut core::ffi::c_void, title: &str) -> Result<Option<String>> {
+    let filter: Vec<u16> = "Видео и аудио (*.mkv;*.mp4;*.avi;*.mov;*.webm;*.mka;*.mp3;*.flac;*.wav)\0*.mkv;*.mp4;*.avi;*.mov;*.webm;*.mka;*.mp3;*.flac;*.wav\0Все файлы (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    pick_file_win32_with_filter(hwnd, title, &filter)
+}
+
+#[cfg(windows)]
 fn pick_file_win32(hwnd: *mut core::ffi::c_void, title: &str) -> Result<Option<String>> {
+    let filter: Vec<u16> = "Executables & Libraries (*.exe;*.dll)\0*.exe;*.dll\0All Files (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    pick_file_win32_with_filter(hwnd, title, &filter)
+}
+
+#[cfg(windows)]
+fn pick_file_win32_with_filter(
+    hwnd: *mut core::ffi::c_void,
+    title: &str,
+    filter: &[u16],
+) -> Result<Option<String>> {
     use windows_sys::Win32::UI::Controls::Dialogs::{
         GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
     };
 
-    let filter: Vec<u16> = "Executables & Libraries (*.exe;*.dll)\0*.exe;*.dll\0All Files (*.*)\0*.*\0\0"
-        .encode_utf16()
-        .collect();
     let mut title_wide: Vec<u16> = title.encode_utf16().collect();
     title_wide.push(0);
     let mut file_buf = vec![0u16; 1024];
@@ -577,4 +627,24 @@ pub(crate) fn post_approve_housekeeping(
         tracing::info!(exported = %target.display(), "Exported AutoApprove episode to library");
     }
     Ok(())
+}
+
+#[tauri::command]
+pub(crate) fn check_required_models(
+    state: State<'_, crate::Dashboard>,
+) -> audio_engine::models::RequiredModelsStatus {
+    audio_engine::models::check_required_models(&state.settings.models_dir())
+}
+
+#[tauri::command]
+pub(crate) async fn download_required_models(
+    app: AppHandle,
+    state: State<'_, crate::Dashboard>,
+) -> Result<audio_engine::models::RequiredModelsStatus, String> {
+    let dir = state.settings.models_dir();
+    audio_engine::models::ensure_required_models(&dir, |progress| {
+        let _ = app.emit("model-download-progress", &progress);
+    })
+    .await
+    .map_err(|error| format!("{error:#}"))
 }

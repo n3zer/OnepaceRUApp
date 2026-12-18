@@ -3,7 +3,9 @@ import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow'
 import { ArrowDown, Copy, Download, Search, Terminal, X } from 'lucide-react'
-import { native } from './api'
+import { native, type Job } from './api'
+import { DonorRecoveryPanel, isMissingDonorJob } from './recovery-dialog'
+import { stageDisplayName } from './ui-locale'
 import './job-console.css'
 
 type Line = {
@@ -16,17 +18,10 @@ type Line = {
 type LineEvent = { job_id: string; watch_id: string; line: Line }
 type Snapshot = { watch_id: string; lines: Line[] }
 const maxLines = 2000
-const filters = ['All', 'Warnings & Errors', 'FFmpeg / Downloader'] as const
+const filters = ['Все', 'Предупр. и ошибки', 'FFmpeg / Загрузчик'] as const
 type Filter = typeof filters[number]
-const stages: Record<string, string> = {
-  download: 'Download', ingest: 'Ingest', match: 'Match', calibrate: 'Calibrate',
-  'build-audio': 'Audio', audio: 'Audio', audit: 'QA', qa: 'QA', upload: 'Upload',
-}
 
-const stageLabel = (line: Line) => {
-  const stage = line.stage?.toLowerCase().replaceAll('_', '-')
-  return stage ? stages[stage] ?? line.stage : null
-}
+const stageLabel = (line: Line) => line.stage ? stageDisplayName(line.stage) : null
 const sourceLabel = (line: Line) => line.source === 'ffmpeg' ? 'FFMPEG' : line.source === 'download' ? 'DL' : ''
 const formatLine = (line: Line) => [line.timestamp, stageLabel(line) ? `[${stageLabel(line)}]` : '', line.level, sourceLabel(line), line.message].filter(Boolean).join(' ')
 const displayTime = (timestamp: string | null) => {
@@ -35,16 +30,28 @@ const displayTime = (timestamp: string | null) => {
   return Number.isNaN(date.valueOf()) ? timestamp : date.toLocaleTimeString([], { hour12: false })
 }
 
-export function JobConsole({ jobId, title, onClose }: { jobId: string; title: string; onClose: () => void }) {
+export function JobConsole({
+  jobId,
+  title,
+  job,
+  onRecovered,
+  onClose,
+}: {
+  jobId: string
+  title: string
+  job?: Job
+  onRecovered?: () => void | Promise<void>
+  onClose: () => void
+}) {
   const dialog = useRef<HTMLDialogElement>(null)
   const output = useRef<HTMLDivElement>(null)
   const lastScrollTop = useRef(0)
   const nextKey = useRef(0)
   const [lines, setLines] = useState<{ key: number; line: Line }[]>([])
-  const [filter, setFilter] = useState<Filter>('All')
+  const [filter, setFilter] = useState<Filter>('Все')
   const [search, setSearch] = useState('')
   const [follow, setFollow] = useState(true)
-  const [connection, setConnection] = useState(native ? 'Connecting…' : 'Preview')
+  const [connection, setConnection] = useState(native ? 'Подключение…' : 'Предпросмотр')
   const [notice, setNotice] = useState('')
 
   useLayoutEffect(() => {
@@ -65,9 +72,9 @@ export function JobConsole({ jobId, title, onClose }: { jobId: string; title: st
     const start = async () => {
       if (!native) {
         setLines(keys([
-          { timestamp: new Date().toISOString(), stage: 'download', level: 'INFO', source: 'download', message: 'Preview: source transfer completed' },
-          { timestamp: new Date().toISOString(), stage: 'ingest', level: 'INFO', source: 'ffmpeg', message: 'Preview: frame=240 out_time=00:00:10.000 speed=22.6x' },
-          { timestamp: new Date().toISOString(), stage: 'audit', level: 'WARN', source: 'pipeline', message: 'Preview: RISKY_CUT at 00:04:28.500' },
+          { timestamp: new Date().toISOString(), stage: 'download', level: 'INFO', source: 'download', message: 'Предпросмотр: загрузка исходника завершена' },
+          { timestamp: new Date().toISOString(), stage: 'ingest', level: 'INFO', source: 'ffmpeg', message: 'Предпросмотр: frame=240 out_time=00:00:10.000 speed=22.6x' },
+          { timestamp: new Date().toISOString(), stage: 'audit', level: 'WARN', source: 'pipeline', message: 'Предпросмотр: RISKY_CUT на 00:04:28.500' },
         ]))
         return
       }
@@ -94,10 +101,10 @@ export function JobConsole({ jobId, title, onClose }: { jobId: string; title: st
         watchId = snapshot.watch_id
         const early = pending.filter((event) => event.watch_id === watchId).map((event) => event.line)
         setLines(keys([...snapshot.lines, ...early].slice(-maxLines)))
-        setConnection('Live')
+        setConnection('Онлайн')
       } catch (error) {
         if (disposed) return
-        setConnection('Disconnected')
+        setConnection('Отключено')
         setNotice(String(error))
         try {
           const history = await invoke<Line[]>('get_job_logs', { jobId, tailLines: 600 })
@@ -116,8 +123,8 @@ export function JobConsole({ jobId, title, onClose }: { jobId: string; title: st
 
   const term = search.trim().toLowerCase()
   const visible = lines.filter(({ line }) =>
-    (filter === 'All' || (filter === 'Warnings & Errors' && ['WARN', 'ERROR'].includes(line.level))
-      || (filter === 'FFmpeg / Downloader' && line.source !== 'pipeline'))
+    (filter === 'Все' || (filter === 'Предупр. и ошибки' && ['WARN', 'ERROR'].includes(line.level))
+      || (filter === 'FFmpeg / Загрузчик' && line.source !== 'pipeline'))
     && (!term || formatLine(line).toLowerCase().includes(term)),
   )
   const scrollToEnd = () => {
@@ -133,9 +140,9 @@ export function JobConsole({ jobId, title, onClose }: { jobId: string; title: st
   const copy = async () => {
     try {
       await navigator.clipboard.writeText(exportText())
-      setNotice('Copied logs.')
+      setNotice('Логи скопированы.')
     } catch {
-      setNotice('Clipboard access failed. Use Download .log to save the logs.')
+      setNotice('Нет доступа к буферу обмена. Используйте «Скачать .log».')
     }
   }
   const download = () => {
@@ -151,17 +158,30 @@ export function JobConsole({ jobId, title, onClose }: { jobId: string; title: st
     <div className="job-console-content">
       <header className="job-console-header">
         <div className="job-console-icon"><Terminal size={20} /></div>
-        <div><h2 id="job-console-title">Build console</h2><p>{title}</p></div>
-        <span className="job-console-connection" data-live={connection === 'Live'}><i />{connection}</span>
-        <button type="button" className="icon-button" onClick={onClose} aria-label="Close console"><X size={20} /></button>
+        <div><h2 id="job-console-title">Консоль сборки</h2><p>{title}</p></div>
+        <span className="job-console-connection" data-live={connection === 'Онлайн'}><i />{connection}</span>
+        <button type="button" className="icon-button" onClick={onClose} aria-label="Закрыть консоль"><X size={20} /></button>
       </header>
       <div className="job-console-toolbar">
-        <div className="job-console-filters" aria-label="Filter console output">
+        <div className="job-console-filters" aria-label="Фильтр вывода консоли">
           {filters.map((name) => <button type="button" key={name} aria-pressed={filter === name} onClick={() => setFilter(name)}>{name}</button>)}
         </div>
-        <label className="job-search"><Search size={15} /><input type="search" aria-label="Search logs" placeholder="Search logs" value={search} onChange={(event) => setSearch(event.target.value)} /></label>
+        <label className="job-search"><Search size={15} /><input type="search" aria-label="Поиск в логах" placeholder="Поиск в логах" value={search} onChange={(event) => setSearch(event.target.value)} /></label>
       </div>
-      <div className="job-console-terminal" role="region" aria-label="Log output" tabIndex={0} ref={output} onScroll={(event) => {
+      {job && isMissingDonorJob(job) && (
+        <div className="job-console-recovery">
+          <DonorRecoveryPanel
+            job={job}
+            episodeTitle={title}
+            compact
+            onRecovered={async () => {
+              await onRecovered?.()
+              setNotice('Источник донора прикреплён, задача возобновлена.')
+            }}
+          />
+        </div>
+      )}
+      <div className="job-console-terminal" role="region" aria-label="Вывод логов" tabIndex={0} ref={output} onScroll={(event) => {
         const element = event.currentTarget
         if (element.scrollTop < lastScrollTop.current && element.scrollHeight - element.clientHeight - element.scrollTop > 24) setFollow(false)
         lastScrollTop.current = element.scrollTop
@@ -175,14 +195,14 @@ export function JobConsole({ jobId, title, onClose }: { jobId: string; title: st
             <span className="job-console-level">{line.level}</span>
             <span className="job-console-message">{source && <strong>{source} </strong>}{line.message}</span>
           </div>
-        }) : <p className="job-console-empty">{lines.length ? 'No lines match your filters.' : 'Waiting for job output…'}</p>}
+        }) : <p className="job-console-empty">{lines.length ? 'Нет строк по выбранным фильтрам.' : 'Ожидание вывода задачи…'}</p>}
       </div>
       <footer className="job-console-footer">
-        <label className="job-console-follow"><input type="checkbox" checked={follow} onChange={(event) => setFollow(event.target.checked)} />Auto-scroll</label>
-        {!follow && <button type="button" onClick={() => setFollow(true)}><ArrowDown size={14} />Jump to bottom</button>}
+        <label className="job-console-follow"><input type="checkbox" checked={follow} onChange={(event) => setFollow(event.target.checked)} />Автопрокрутка</label>
+        {!follow && <button type="button" onClick={() => setFollow(true)}><ArrowDown size={14} />В конец</button>}
         <span className="job-console-notice" aria-live="polite">{notice}</span>
-        <button type="button" disabled={!lines.length} onClick={() => void copy()} title="Copy all loaded log lines"><Copy size={14} />Copy logs</button>
-        <button type="button" disabled={!lines.length} onClick={download} title="Download all loaded log lines"><Download size={14} />Download .log</button>
+        <button type="button" disabled={!lines.length} onClick={() => void copy()} title="Скопировать все загруженные строки лога"><Copy size={14} />Копировать</button>
+        <button type="button" disabled={!lines.length} onClick={download} title="Скачать все загруженные строки лога"><Download size={14} />Скачать .log</button>
       </footer>
     </div>
   </dialog>

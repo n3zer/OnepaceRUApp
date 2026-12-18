@@ -4,9 +4,9 @@ import { convertFileSrc, invoke, isTauri } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { AudioLines, CircleAlert, Film, FolderOpen, Layers, LoaderCircle, Maximize2, Minimize2, Pause, Play, RotateCcw, RotateCw, Scissors, ShieldAlert, Volume2, VolumeX, X } from 'lucide-react'
 import '@fontsource-variable/manrope'
-import { api, type HighlightMarkerEvent, type MediaKind, type PreviewSliceView, type QaView, type TimelineMarker } from './api'
+import { api, type AudioLeveling, type HighlightMarkerEvent, type MediaKind, type PreviewSliceView, type QaView, type TimelineMarker } from './api'
 import { TimelineDock, type LiveCut, type TimelineMode } from './timeline-dock'
-import { TimelineAudio } from './timeline-audio'
+import { TimelineAudio, WebAudioLeveler } from './timeline-audio'
 import { donorLabel } from './timeline-model'
 import { formatTimecodeMs, QaInspector } from './qa-inspector'
 import './styles.css'
@@ -95,10 +95,22 @@ function Player() {
   const revision = useRef(0)
   const nativeClock = useRef<{ state: PlaybackState; at: number } | null>(null)
   const timelineAudio = useRef<TimelineAudio | null>(null)
+  const fallbackLeveler = useRef<{
+    context: AudioContext
+    leveler: WebAudioLeveler
+    sources: WeakMap<HTMLMediaElement, MediaElementAudioSourceNode>
+  } | null>(null)
   const auditionRequest = useRef(0)
+  const timelineExit = useRef<((close: () => void) => void) | null>(null)
   const fallbackAuditionMute = useRef<{ element: HTMLMediaElement; muted: boolean } | null>(null)
-  const [audition, setAudition] = useState<{ view: PreviewSliceView; buffer: AudioBuffer } | null>(null)
-  const auditionCache = useRef(new Map<string, { view: PreviewSliceView; buffer: AudioBuffer }>())
+  const [audition, setAudition] = useState<{ view: PreviewSliceView; buffer: AudioBuffer; leveling: AudioLeveling } | null>(null)
+  const auditionCache = useRef(new Map<string, { view: PreviewSliceView; buffer: AudioBuffer; leveling: AudioLeveling }>())
+  const [timelineLeveling, setTimelineLeveling] = useState<{ current: AudioLeveling; saved: AudioLeveling }>({
+    current: 'off',
+    saved: 'off',
+  })
+  const timelineLevelingRef = useRef(timelineLeveling)
+  timelineLevelingRef.current = timelineLeveling
   const [liveCuts, setLiveCuts] = useState<LiveCut[] | null>(null)
   const [loopAudition, setLoopAudition] = useState(false)
   const nativeMuteQueue = useRef(Promise.resolve())
@@ -160,7 +172,7 @@ function Player() {
       title: media.title,
       embedded: true,
       loaded: true,
-      error: el?.error ? `WebView2 playback error (${el.error.code})` : null,
+      error: el?.error ? `Ошибка воспроизведения WebView2 (${el.error.code})` : null,
       position: pos,
       duration: dur,
       paused: el ? el.paused : true,
@@ -271,6 +283,9 @@ function Player() {
       }))
       stops.push(await listen('pipeline-refresh', () => {
         if (mounted && activeJobId) void loadQa(activeJobId)
+      }))
+      stops.push(await listen<string>('pipeline-error', ({ payload }) => {
+        if (mounted && activeJobId) setError(`Ошибка фоновой обработки: ${payload}`)
       }))
       stops.push(await listen<string>('player-reloaded', (event) => {
         if (mounted && (!activeJobId || event.payload === activeJobId)) {
@@ -549,11 +564,15 @@ function Player() {
   }, [activeJobId])
 
   const timelineError = useCallback((message: string) => setError(message), [])
+  const handleLevelingChange = useCallback((current: AudioLeveling, saved: AudioLeveling) => {
+    setTimelineLeveling((prev) => (prev.current === current && prev.saved === saved ? prev : { current, saved }))
+  }, [])
   const timelinePreview = useCallback(async (
     key: string,
     render: () => Promise<PreviewSliceView>,
     isCurrent: () => boolean,
     seek: boolean,
+    leveling: AudioLeveling,
   ) => {
     const request = ++auditionRequest.current
     const cache = auditionCache.current
@@ -562,17 +581,18 @@ function Player() {
       const view = await render()
       if (request !== auditionRequest.current || !isCurrent()) return
       const response = await fetch(convertFileSrc(view.path))
-      if (!response.ok) throw new Error(`Could not read preview audio (${response.status})`)
+      if (!response.ok) throw new Error(`Не удалось прочитать аудио предпросмотра (${response.status})`)
       const bytes = await response.arrayBuffer()
       if (request !== auditionRequest.current || !isCurrent()) return
       const audio = timelineAudio.current ??= new TimelineAudio()
       const buffer = await audio.decode(bytes)
       if (request !== auditionRequest.current || !isCurrent()) return
-      next = { view, buffer }
+      next = { view, buffer, leveling }
     }
     cache.delete(key)
     cache.set(key, next)
     if (cache.size > 8) cache.delete(cache.keys().next().value!)
+    timelineAudio.current?.setFallbackLeveling(timelineLevelingRef.current.current, next.leveling)
     timelineAudio.current?.resume()
     setAudition(next)
     if (seek) await control({ kind: 'seek', seconds: next.view.preview_offset_ms / 1_000 })
@@ -588,6 +608,11 @@ function Player() {
   useEffect(() => () => {
     auditionRequest.current += 1
     timelineAudio.current?.dispose()
+    if (fallbackLeveler.current) {
+      fallbackLeveler.current.leveler.dispose()
+      void fallbackLeveler.current.context.close()
+      fallbackLeveler.current = null
+    }
   }, [])
   useEffect(() => {
     stopAudition()
@@ -600,6 +625,39 @@ function Player() {
 
   const onMasterVideo = state?.media_kind === 'final_mkv'
   const auditionActive = audition !== null
+  useEffect(() => {
+    timelineAudio.current?.setFallbackLeveling(
+      timelineLeveling.current,
+      audition?.leveling ?? timelineLeveling.saved,
+    )
+  }, [audition?.leveling, timelineLeveling.current, timelineLeveling.saved])
+  useEffect(() => {
+    if (!isFallback) return
+    const el = activeMediaElement()
+    const shouldLevel = timelineOpen && onMasterVideo && !auditionActive
+      && timelineLeveling.current !== timelineLeveling.saved
+    if (!el || !shouldLevel) {
+      fallbackLeveler.current?.leveler.update('off', 'off')
+      return
+    }
+    let graph = fallbackLeveler.current
+    if (!graph) {
+      const context = new AudioContext({ latencyHint: 'interactive' })
+      const leveler = new WebAudioLeveler(context)
+      leveler.output.connect(context.destination)
+      graph = { context, leveler, sources: new WeakMap() }
+      fallbackLeveler.current = graph
+    }
+    if (!graph.sources.has(el)) {
+      const src = graph.context.createMediaElementSource(el)
+      src.connect(graph.leveler.entry)
+      graph.sources.set(el, src)
+    }
+    if (graph.context.state === 'suspended') {
+      void graph.context.resume().catch(() => {})
+    }
+    graph.leveler.update(timelineLeveling.current, timelineLeveling.saved)
+  }, [activeMediaElement, auditionActive, fallbackGeneration, isFallback, onMasterVideo, timelineLeveling.current, timelineLeveling.saved, timelineOpen])
   const auditionTransport = useRef({ audition, loop: loopAudition })
   useLayoutEffect(() => {
     auditionTransport.current = { audition, loop: loopAudition }
@@ -648,6 +706,7 @@ function Player() {
         frame = requestAnimationFrame(update)
         return
       }
+      audio.setFallbackLeveling(timelineLevelingRef.current.current, current.leveling)
       if (current.buffer !== lastBuffer) {
         previouslyInside = false
         loopPending = false
@@ -694,8 +753,22 @@ function Player() {
     }
   }, [activeJobId, activeMediaElement, auditionActive, control, isFallback, onMasterVideo, ready, timelineOpen])
   const toggleTimeline = useCallback(() => {
-    setTimelineMounted(true)
-    setTimelineOpen((open) => !open)
+    if (timelineOpen) {
+      timelineExit.current?.(() => setTimelineOpen(false))
+    } else {
+      setTimelineMounted(true)
+      setTimelineOpen(true)
+    }
+  }, [timelineOpen])
+
+  useEffect(() => {
+    if (!native) return
+    const subscription = listen<boolean>('player-close-requested', ({ payload: closeApp }) => {
+      const close = () => void invoke('close_player', { closeApp }).catch((cause) => setError(String(cause)))
+      if (timelineExit.current) timelineExit.current(close)
+      else close()
+    })
+    return () => { void subscription.then((stop) => stop()) }
   }, [])
 
   useEffect(() => {
@@ -766,17 +839,18 @@ function Player() {
   const unavailable = !native || !loaded || rebuilding || fallbackPreparing
   const isQaReel = state?.media_kind === 'qa_reel'
   const timelineDurationMs = Math.max(Math.round(duration * 1_000), qa?.duration_ms ?? 0, 1)
-  const riskyMarkers = qa?.markers.filter((marker) => marker.code === 'RISKY_CUT') ?? []
-  const selectedMarker = qa?.markers.find((marker) => marker.id === selectedMarkerId) ?? null
-  const riskyCount = qa?.report?.critical_risky_cuts ?? riskyMarkers.length
+  const riskyMarkers = qa?.markers.filter((marker) => marker.code === 'RISKY_CUT' && !qa.reviewed_risks?.includes(marker.timestamp_ms)) ?? []
+  const selectedMarker = qa?.markers.find((marker) => marker.id === selectedMarkerId
+    && !qa.reviewed_risks?.includes(marker.timestamp_ms)) ?? null
+  const riskyCount = riskyMarkers.length
   const liveRiskyCount = liveCuts?.filter((cut) => cut.issue).length
 
   return <main className="player-app">
     <header className="player-heading">
       <span className="brand-icon"><AudioLines size={20} strokeWidth={2.4} /></span>
       <div className="player-title-block">
-        <h1>{state?.title || qa?.title || 'Video player'}</h1>
-        <p>OnePace Sync {isQaReel ? '· QA Reel' : ''}</p>
+        <h1>{state?.title || qa?.title || 'Видеоплеер'}</h1>
+        <p>OnePace Sync {isQaReel ? '· Нарезка QA' : ''}</p>
       </div>
       <div className="player-header-actions">
         {backendStatus && !pillDismissed && (
@@ -784,7 +858,7 @@ function Player() {
             className={`backend-pill ${isFallback ? 'fallback' : ''}`}
             title={backendStatus.libmpv_path ?? backendStatus.diagnostic ?? undefined}
           >
-            <span>{isFallback ? 'Backend: WebView2 Fallback' : 'Backend: libmpv'}</span>
+            <span>{isFallback ? 'Плеер: WebView2 (резерв)' : 'Плеер: libmpv'}</span>
             {isFallback && (
               <button
                 type="button"
@@ -793,13 +867,13 @@ function Player() {
                 onClick={() => void locateLibmpv()}
               >
                 <FolderOpen size={11} />
-                <span>{locatingMpv ? 'Selecting…' : 'Locate libmpv-2.dll'}</span>
+                <span>{locatingMpv ? 'Выбор…' : 'Указать libmpv-2.dll'}</span>
               </button>
             )}
             <button
               type="button"
               className="backend-pill-dismiss"
-              aria-label="Dismiss backend indicator"
+              aria-label="Скрыть индикатор плеера"
               onClick={() => setPillDismissed(true)}
             >
               <X size={11} />
@@ -808,7 +882,7 @@ function Player() {
         )}
         {(isQaReel || inPreview) && qa?.artifacts.final_mkv && (
           <button type="button" className="secondary-button compact-btn" onClick={() => void api.play(qa.job_id)}>
-            <Play size={13} /> Back to Final MKV
+            <Play size={13} /> К итоговому MKV
           </button>
         )}
         {qa && (
@@ -819,20 +893,20 @@ function Player() {
             onClick={() => setDrawerOpen((open) => !open)}
           >
             <ShieldAlert size={15} />
-            <span>QA Drawer</span>
+            <span>Панель QA</span>
             {liveRiskyCount !== undefined
-              ? <b title="Risky cuts in unsaved edits">{liveRiskyCount}</b>
+              ? <b title="Опасные склейки в несохранённых правках">{liveRiskyCount}</b>
               : riskyCount > 0 && <b>{riskyCount}</b>}
           </button>
         )}
-        <button className="icon-button player-fullscreen" aria-label={state?.fullscreen ? 'Exit fullscreen' : 'Fullscreen'} title="Fullscreen (F)" disabled={!engineReady} onClick={() => void control({ kind: 'fullscreen' })}>
+        <button className="icon-button player-fullscreen" aria-label={state?.fullscreen ? 'Выйти из полноэкранного режима' : 'На весь экран'} title="Полный экран (F)" disabled={!engineReady} onClick={() => void control({ kind: 'fullscreen' })}>
           {state?.fullscreen ? <Minimize2 size={18} /> : <Maximize2 size={18} />}
         </button>
       </div>
     </header>
 
     <div className="player-stage">
-      <section ref={viewport} className="player-viewport" aria-label="Video viewport">
+      <section ref={viewport} className="player-viewport" aria-label="Область видео">
         {isFallback && fallbackMedia && !rebuilding && !fallbackMedia.is_audio_only && (
           <video
             key={`${fallbackMedia.video_path}:${fallbackGeneration}`}
@@ -878,8 +952,8 @@ function Player() {
         {isFallback && fallbackMedia && !rebuilding && fallbackMedia.is_audio_only && (
           <div className="fallback-audio-stage">
             <AudioLines size={36} strokeWidth={2.2} />
-            <strong>{fallbackMedia.title || 'QA Verification Reel'}</strong>
-            <span>Audio playback active via WebView2</span>
+            <strong>{fallbackMedia.title || 'Нарезка проверки QA'}</strong>
+            <span>Воспроизведение аудио через WebView2</span>
             <audio
               key={`${fallbackMedia.video_path}:${fallbackGeneration}`}
               ref={audioRef}
@@ -914,24 +988,24 @@ function Player() {
           {fallbackPreparing ? <LoaderCircle size={29} className="animate-spin" /> : <Film size={29} />}
           <span>
             {fallbackPreparing
-                ? 'Preparing WebView2 playback stream…'
+                ? 'Подготовка потока WebView2…'
                 : !native
-                  ? 'Browser preview mode — EDL timeline & QA drawer interactive below.'
+                  ? 'Режим предпросмотра в браузере — таймлайн EDL и панель QA интерактивны ниже.'
                   : status
-                    ? 'The player could not start.'
+                    ? 'Не удалось запустить плеер.'
                     : state?.embedded === false
-                      ? 'Video plays in the native mpv window.'
-                      : 'Starting the player…'}
+                      ? 'Видео воспроизводится в отдельном окне mpv.'
+                      : 'Запуск плеера…'}
           </span>
         </div>}
       </section>
 
       {drawerOpen && qa && (
-        <aside className="player-qa-drawer" aria-label="QA inspector drawer">
+        <aside className="player-qa-drawer" aria-label="Панель инспектора QA">
           <div className="player-drawer-head">
-            <strong>QA Inspector</strong>
-            {liveRiskyCount !== undefined && <span>{liveRiskyCount} risky · {liveCuts?.length} edited cuts checked</span>}
-            <button type="button" className="icon-button" aria-label="Close QA drawer" onClick={() => setDrawerOpen(false)}><X size={16} /></button>
+            <strong>Инспектор QA</strong>
+            {liveRiskyCount !== undefined && <span>{liveRiskyCount} риск. · проверено склеек: {liveCuts?.length}</span>}
+            <button type="button" className="icon-button" aria-label="Закрыть панель QA" onClick={() => setDrawerOpen(false)}><X size={16} /></button>
           </div>
           <div className="player-drawer-body">
             <QaInspector
@@ -959,31 +1033,44 @@ function Player() {
         positionMs={timelinePositionMs}
         paused={state?.paused ?? true}
         rebuilding={rebuilding}
+        saveLocked={qa?.queue_state === 'Queued' || qa?.status === 'Running'}
         selectedMarkerId={selectedMarkerId}
         reloadToken={timelineReload}
-        onClose={() => setTimelineOpen(false)}
+        exitRequest={timelineExit}
+        onClose={() => {
+          if (timelineExit.current) timelineExit.current(() => setTimelineOpen(false))
+          else setTimelineOpen(false)
+        }}
         onSeek={(ms) => void timelineSeek(ms)}
         onMarkerSeek={(marker) => void timelineMarkerSeek(marker)}
         onPreview={timelinePreview}
+        onLevelingChange={handleLevelingChange}
         onLiveCuts={setLiveCuts}
         auditionActive={audition !== null}
         loopAudition={loopAudition}
         onToggleLoop={toggleAuditionLoop}
         onStopAudition={stopAudition}
         onBackToFinal={() => void api.play(activeJobId).catch((cause) => setError(String(cause)))}
-        onRebuilt={(view) => { qaRequest.current += 1; setQa(view); setError('') }}
+        onSaved={(queued, reviewedRisks) => {
+          qaRequest.current += 1
+          setQa((view) => view?.job_id === activeJobId
+            ? { ...view, rebuilding: queued, reviewed_risks: reviewedRisks }
+            : view)
+          setError('')
+          if (activeJobId) void loadQa(activeJobId)
+        }}
         onError={timelineError}
       />
     )}
 
-    {status && !rebuilding && <div className="player-error" role="alert"><CircleAlert size={15} /><span>{status}</span>{!engineReady && <button className="text-button" onClick={() => { setError(''); setRetry((value) => value + 1) }}>Retry</button>}</div>}
+    {status && (!rebuilding || error) && <div className="player-error" role="alert"><CircleAlert size={15} /><span>{status}</span>{!engineReady && <button className="text-button" onClick={() => { setError(''); setRetry((value) => value + 1) }}>Повторить</button>}</div>}
 
-    <section className="player-controls" aria-label="Playback controls">
+    <section className="player-controls" aria-label="Управление воспроизведением">
       {selectedMarker && (
-        <div className="player-marker-highlight" role="region" aria-label="Highlighted QA issue">
+        <div className="player-marker-highlight" role="region" aria-label="Выбранное замечание QA">
           <span className="risky-badge">{selectedMarker.code.replaceAll('_', ' ')}</span>
           <code>{formatTimecodeMs(selectedMarker.timestamp_ms)}</code>
-          <span className="seek-note">Review from {formatTimecodeMs(Math.max(0, selectedMarker.timestamp_ms - 2_000))}</span>
+          <span className="seek-note">Проверка с {formatTimecodeMs(Math.max(0, selectedMarker.timestamp_ms - 2_000))}</span>
           <p>{selectedMarker.message}</p>
           {selectedMarker.cut_index != null && (
             <button
@@ -991,20 +1078,20 @@ function Player() {
               className="text-button"
               onClick={() => { setFocusedCutIndex(selectedMarker.cut_index); setDrawerOpen(true) }}
             >
-              <Scissors size={13} /> Nudge Cut #{selectedMarker.cut_index + 1}
+              <Scissors size={13} /> Сдвинуть склейку #{selectedMarker.cut_index + 1}
             </button>
           )}
-          <button type="button" className="icon-button" aria-label="Dismiss highlighted issue" onClick={() => setSelectedMarkerId(null)}><X size={14} /></button>
+          <button type="button" className="icon-button" aria-label="Скрыть замечание" onClick={() => setSelectedMarkerId(null)}><X size={14} /></button>
         </div>
       )}
 
       {!isQaReel && qa && qa.spans.length > 0 && (
         <div className="edl-timeline-row">
-          <span className="edl-label" title="Green: matched donor audio · Gray: Japanese gap · Red: RISKY_CUT">EDL</span>
+          <span className="edl-label" title="Зелёный: русская озвучка · Серый: японский пропуск · Красный: RISKY_CUT">EDL</span>
           <div
             className="edl-bar"
             role="group"
-            aria-label="Interactive EDL timeline"
+            aria-label="Интерактивная шкала EDL"
             onClick={(event) => {
               if (unavailable || (event.target as HTMLElement).closest('button')) return
               const bounds = event.currentTarget.getBoundingClientRect()
@@ -1017,8 +1104,8 @@ function Player() {
               const leftPct = (span.start_ms / timelineDurationMs) * 100
               const widthPct = Math.max(0.15, ((span.end_ms - span.start_ms) / timelineDurationMs) * 100)
               const label = span.kind === 'match'
-                ? `Matched (${formatTimecodeMs(span.start_ms)} – ${formatTimecodeMs(span.end_ms)}${span.donor_file ? ` · ${donorLabel(span.donor_file)}` : ''})`
-                : `Gap (${formatTimecodeMs(span.start_ms)} – ${formatTimecodeMs(span.end_ms)})`
+                ? `Совпадение (${formatTimecodeMs(span.start_ms)} – ${formatTimecodeMs(span.end_ms)}${span.donor_file ? ` · ${donorLabel(span.donor_file)}` : ''})`
+                : `Пропуск (${formatTimecodeMs(span.start_ms)} – ${formatTimecodeMs(span.end_ms)})`
               return (
                 <div
                   key={`${span.kind}-${span.start_ms}-${index}`}
@@ -1044,10 +1131,10 @@ function Player() {
                   type="button"
                   className={`edl-marker risky ${active ? 'selected' : ''}`}
                   style={{ left: `${leftPct}%` }}
-                  aria-label={`RISKY CUT at ${formatTimecodeMs(marker.timestamp_ms)}: ${marker.message}`}
+                  aria-label={`ОПАСНАЯ СКЛЕЙКА на ${formatTimecodeMs(marker.timestamp_ms)}: ${marker.message}`}
                   aria-pressed={active}
                   disabled={rebuilding}
-                  title={`RISKY CUT · ${formatTimecodeMs(marker.timestamp_ms)} — Click to seek to ${formatTimecodeMs(Math.max(0, marker.timestamp_ms - 2_000))}`}
+                  title={`ОПАСНАЯ СКЛЕЙКА · ${formatTimecodeMs(marker.timestamp_ms)} — Нажмите для перехода к ${formatTimecodeMs(Math.max(0, marker.timestamp_ms - 2_000))}`}
                   onClick={(event) => {
                     event.stopPropagation()
                     void handleMarkerClick(marker)
@@ -1057,16 +1144,16 @@ function Player() {
             })}
           </div>
           <span className="edl-legend" aria-hidden="true">
-            <i className="dot-match" />Match
-            <i className="dot-gap" />Gap
-            <i className="dot-risky" />Risky
+            <i className="dot-match" />Озвучка
+            <i className="dot-gap" />Пропуск
+            <i className="dot-risky" />Риск
           </span>
         </div>
       )}
 
       <div className="player-timeline">
         <span>{formatTime(position)}</span>
-        <input type="range" aria-label="Seek" min={0} max={duration || 1} step={0.1} value={Math.min(position, duration || 1)} disabled={unavailable || duration === 0}
+        <input type="range" aria-label="Перемотка" min={0} max={duration || 1} step={0.1} value={Math.min(position, duration || 1)} disabled={unavailable || duration === 0}
           style={{ '--fill': `${duration ? Math.min(100, position / duration * 100) : 0}%` } as React.CSSProperties}
           onPointerDown={(event) => { dragging.current = true; event.currentTarget.setPointerCapture(event.pointerId) }}
           onPointerCancel={() => { dragging.current = false; setScrub(null) }}
@@ -1076,27 +1163,27 @@ function Player() {
       </div>
       <div className="player-toolbar">
         <div className="transport">
-          <button className="icon-button" aria-label="Back 10 seconds" title="Back 10 seconds" disabled={unavailable} onClick={() => void control({ kind: 'jump', seconds: -10 })}><RotateCcw size={16} /></button>
-          <button className="play-toggle" aria-label={state?.paused ? 'Play' : 'Pause'} title="Play or pause (Space)" disabled={unavailable} onClick={() => void control({ kind: 'toggle_pause' })}>{state?.paused ? <Play size={17} fill="currentColor" /> : <Pause size={17} fill="currentColor" />}</button>
-          <button className="icon-button" aria-label="Forward 10 seconds" title="Forward 10 seconds" disabled={unavailable} onClick={() => void control({ kind: 'jump', seconds: 10 })}><RotateCw size={16} /></button>
-          <button className="icon-button" aria-label={state?.muted ? 'Unmute' : 'Mute'} disabled={unavailable} onClick={() => void control({ kind: 'toggle_mute' })}>{state?.muted ? <VolumeX size={17} /> : <Volume2 size={17} />}</button>
-          <input className="player-volume" type="range" aria-label="Volume" min={0} max={100} value={state?.volume ?? 100} disabled={unavailable} onChange={(event) => void control({ kind: 'volume', value: event.currentTarget.valueAsNumber })} />
-          <button type="button" className={`secondary-button compact-btn ${timelineOpen ? 'active' : ''}`} aria-pressed={timelineOpen} title="Timeline editor (T)" onClick={(event) => { event.currentTarget.blur(); toggleTimeline() }}><Layers size={14} /> Timeline [T]</button>
+          <button className="icon-button" aria-label="Назад на 10 секунд" title="Назад на 10 секунд" disabled={unavailable} onClick={() => void control({ kind: 'jump', seconds: -10 })}><RotateCcw size={16} /></button>
+          <button className="play-toggle" aria-label={state?.paused ? 'Воспроизвести' : 'Пауза'} title="Воспроизведение / пауза (Пробел)" disabled={unavailable} onClick={() => void control({ kind: 'toggle_pause' })}>{state?.paused ? <Play size={17} fill="currentColor" /> : <Pause size={17} fill="currentColor" />}</button>
+          <button className="icon-button" aria-label="Вперёд на 10 секунд" title="Вперёд на 10 секунд" disabled={unavailable} onClick={() => void control({ kind: 'jump', seconds: 10 })}><RotateCw size={16} /></button>
+          <button className="icon-button" aria-label={state?.muted ? 'Включить звук' : 'Выключить звук'} disabled={unavailable} onClick={() => void control({ kind: 'toggle_mute' })}>{state?.muted ? <VolumeX size={17} /> : <Volume2 size={17} />}</button>
+          <input className="player-volume" type="range" aria-label="Громкость" min={0} max={100} value={state?.volume ?? 100} disabled={unavailable} onChange={(event) => void control({ kind: 'volume', value: event.currentTarget.valueAsNumber })} />
+          <button type="button" className={`secondary-button compact-btn ${timelineOpen ? 'active' : ''}`} aria-pressed={timelineOpen} title="Редактор таймлайна (T)" onClick={(event) => { event.currentTarget.blur(); toggleTimeline() }}><Layers size={14} /> Таймлайн [T]</button>
         </div>
         <div className="player-selects">
-          <label>Speed<select aria-label="Playback speed" title="Adjust speed with [ and ]" disabled={unavailable} value={activeSpeed} onChange={(event) => void control({ kind: 'speed', value: Number(event.currentTarget.value) })}>
+          <label>Скорость<select aria-label="Скорость воспроизведения" title="Регулируйте скорость клавишами [ и ]" disabled={unavailable} value={activeSpeed} onChange={(event) => void control({ kind: 'speed', value: Number(event.currentTarget.value) })}>
             {speeds.map((speed) => <option key={speed} value={speed}>{Number.isInteger(speed) ? speed.toFixed(1) : speed}×</option>)}
           </select></label>
-          <label>Audio<select aria-label="Audio track" disabled={unavailable || (!state?.russian_available && !state?.japanese_available)} value={state?.audio_mode ?? ''} onChange={(event) => void control({ kind: 'audio', mode: event.currentTarget.value as AudioMode })}>
-            {!state?.audio_mode && <option value="" disabled>Current track</option>}
-            <option value="russian" disabled={!state?.russian_available}>RU Dub</option><option value="japanese" disabled={!state?.japanese_available}>Original JP</option>
-            <option value="stereo_ab" disabled={!state?.japanese_available || !state?.russian_available} title="Japanese left, Russian right">Stereo A/B</option>
+          <label>Звук<select aria-label="Аудиодорожка" disabled={unavailable || (!state?.russian_available && !state?.japanese_available)} value={state?.audio_mode ?? ''} onChange={(event) => void control({ kind: 'audio', mode: event.currentTarget.value as AudioMode })}>
+            {!state?.audio_mode && <option value="" disabled>Текущая</option>}
+            <option value="russian" disabled={!state?.russian_available}>Русская озвучка</option><option value="japanese" disabled={!state?.japanese_available}>Оригинал JP</option>
+            <option value="stereo_ab" disabled={!state?.japanese_available || !state?.russian_available} title="Японский слева, русский справа">Стерео A/B</option>
           </select></label>
-          <label>Subtitles<select aria-label="Subtitle track" disabled={unavailable || !state?.subtitles.length} value={state?.subtitle ?? ''} onChange={(event) => void control({ kind: 'subtitle', id: event.currentTarget.value === '' ? null : Number(event.currentTarget.value) })}>
-            <option value="">Off</option>{state?.subtitles.map((track) => <option key={track.id} value={track.id}>{track.label}</option>)}
+          <label>Субтитры<select aria-label="Дорожка субтитров" disabled={unavailable || !state?.subtitles.length} value={state?.subtitle ?? ''} onChange={(event) => void control({ kind: 'subtitle', id: event.currentTarget.value === '' ? null : Number(event.currentTarget.value) })}>
+            <option value="">Выкл</option>{state?.subtitles.map((track) => <option key={track.id} value={track.id}>{track.label}</option>)}
           </select></label>
-          <label>Chapters<select aria-label="Chapter" disabled={unavailable || !state?.chapters.length} value={state?.chapter ?? ''} onChange={(event) => void control({ kind: 'chapter', index: Number(event.currentTarget.value) })}>
-            {state?.chapter == null && <option value="" disabled>{state?.chapters.length ? 'Select' : 'None'}</option>}
+          <label>Главы<select aria-label="Глава" disabled={unavailable || !state?.chapters.length} value={state?.chapter ?? ''} onChange={(event) => void control({ kind: 'chapter', index: Number(event.currentTarget.value) })}>
+            {state?.chapter == null && <option value="" disabled>{state?.chapters.length ? 'Выбрать' : 'Нет'}</option>}
             {state?.chapters.map((chapter) => <option key={chapter.index} value={chapter.index}>{formatTime(chapter.seconds)} · {chapter.title}</option>)}
           </select></label>
         </div>

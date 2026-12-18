@@ -9,12 +9,13 @@ use std::{
     },
 };
 
-use core_types::{DEFAULT_DUCKING_DB, Edl, EdlSegment, EdlSegmentKind};
+use core_types::{DEFAULT_DUCKING_DB, Edl, EdlSegment, EdlSegmentKind, EnvelopePoint};
 use tokio::{sync::Semaphore, task::JoinSet};
 
 use super::{
     AUTO_ISOLATE_TEMPO, CalibrationError, CalibrationOptions, Clip, DonorTracks,
-    FRAMES_PER_MS, OwnedClip, donor_clip, extract_pcm, media, voice_mix,
+    FRAMES_PER_MS, OwnedClip, donor_clip, extract_pcm, leveling, media, preload_donor_tracks,
+    voice_mix,
 };
 
 struct Voice<'a> {
@@ -113,202 +114,45 @@ pub(super) async fn render(
     pcm_path: &Path,
     options: &CalibrationOptions,
     measure_loudness: bool,
+    dsp: super::RenderDsp,
 ) -> Result<(), CalibrationError> {
     let warm_start = start_ms.saturating_sub(880);
     let first = warm_start * FRAMES_PER_MS;
     let end = (start_ms + duration_ms) * FRAMES_PER_MS;
-    let bed_samples = extract_pcm(
-        &Clip {
-            path: reference,
-            stream: japanese,
-            start_ms: (reference_media.origin_ms + warm_start as f64).max(0.0),
-            pace: 1.0,
-            frames: end - first,
-            gain_db: reference_gain_db,
-            preview_micro_tempo: false,
-        },
-        Some(job_dir),
-        options,
-    )
-    .await?;
+    let full_frames = edl.duration_ms().max(start_ms + duration_ms) * FRAMES_PER_MS;
+    let envelope = core_types::normalize_jp_volume_envelope(&edl.jp_volume_envelope);
 
-    let mut tracks = DonorTracks::new();
-    struct VoiceTask {
-        clip: OwnedClip,
-        layer_work: PathBuf,
-        range: Range<u64>,
-        full_range: Range<u64>,
-        fade_in: u64,
-        fade_out: u64,
-        isolated: bool,
-        single_track: bool,
-        track_num: u8,
-        explicit_fade: bool,
-        depth: f32,
-        overlap_windows: Vec<Range<u64>>,
-    }
-    let mut planned = Vec::new();
-    for (index, voice) in voices(edl).into_iter().enumerate() {
-        let range = first.max(voice.range.start)..end.min(voice.range.end);
-        if range.is_empty() {
-            continue;
-        }
-        let segment = voice.segment;
-        let EdlSegmentKind::Match {
-            donor_file,
-            src_start_ms,
-            src_end_ms,
-            manual_offset_ms,
-            ..
-        } = &segment.kind
-        else {
-            unreachable!("only Match segments become voices")
-        };
-        let (clip, single_track) = donor_clip(
-            donor_file,
-            *src_start_ms,
-            *src_end_ms,
-            *manual_offset_ms,
-            segment.dst_start_ms,
-            segment.dst_end_ms,
-            range.start as f64 / FRAMES_PER_MS as f64,
-            segment.clamped_tempo_factor(),
-            range.end - range.start,
+    let bed_fut = leveling::leveled_jp_bed(
+        reference,
+        reference_media.origin_ms,
+        japanese,
+        reference_gain_db,
+        warm_start,
+        end - first,
+        full_frames,
+        Some(job_dir),
+        work_dir,
+        options,
+        dsp.leveling,
+        dsp.two_pass,
+    );
+
+    let (bed_samples, layers) = tokio::try_join!(
+        Box::pin(bed_fut),
+        Box::pin(render_ru_layers(
+            edl,
+            first,
+            end,
             offset,
             slope,
             destinations,
+            job_dir,
+            work_dir,
             options,
             measure_loudness,
-            &mut tracks,
-        )
-        .await?;
-        let layer_work = work_dir.join(format!("voice-work-{index}"));
-        let isolated = segment.isolate_vocals
-            || segment.l_cut_tail_ms > 0
-            || (single_track && segment.tempo_factor > AUTO_ISOLATE_TEMPO);
-        planned.push(VoiceTask {
-            clip: OwnedClip::from_clip(&clip),
-            layer_work,
-            range,
-            full_range: voice.range,
-            fade_in: voice.fade_in,
-            fade_out: voice.fade_out,
-            isolated,
-            single_track,
-            track_num: segment.track,
-            explicit_fade: segment.fade_in_ms != 0 || segment.fade_out_ms != 0,
-            depth: if segment.ducking_db.is_finite() {
-                -segment.ducking_db.clamp(-30.0, 0.0)
-            } else {
-                -DEFAULT_DUCKING_DB
-            },
-            overlap_windows: Vec::new(),
-        });
-    }
-
-    let track0_ranges: Vec<Range<u64>> = planned
-        .iter()
-        .filter(|task| task.track_num == 0)
-        .map(|task| task.range.clone())
-        .collect();
-    for task in &mut planned {
-        assign_overlap_isolation(
-            task.track_num,
-            &task.range,
-            &mut task.isolated,
-            &mut task.overlap_windows,
-            &track0_ranges,
-        );
-    }
-
-    let workers = Arc::new(Semaphore::new(crate::effective_render_threads()));
-    let separation_available = Arc::new(AtomicBool::new(true));
-    let mut set = JoinSet::new();
-    for task in planned {
-        let workers = Arc::clone(&workers);
-        let separation_available = Arc::clone(&separation_available);
-        let job_dir = job_dir.to_owned();
-        let options = options.clone();
-        set.spawn(async move {
-            let _permit = workers
-                .acquire_owned()
-                .await
-                .map_err(|_| io::Error::other("layered render worker pool closed"))?;
-            let (samples, separated) = if task.isolated && separation_available.load(Ordering::Relaxed)
-            {
-                tokio::fs::create_dir_all(&task.layer_work).await?;
-                match voice_mix::extract_separated_pcm(
-                    &task.clip.as_clip(),
-                    &job_dir,
-                    &task.layer_work,
-                    &options,
-                )
-                .await
-                {
-                    Ok(pcm) => (pcm, true),
-                    Err(error) => {
-                        tracing::warn!(%error, donor = %task.clip.path.display(), "Using donor audio because vocal separation is unavailable");
-                        separation_available.store(false, Ordering::Relaxed);
-                        (extract_pcm(&task.clip.as_clip(), Some(&job_dir), &options).await?, false)
-                    }
-                }
-            } else {
-                let mut base = extract_pcm(&task.clip.as_clip(), Some(&job_dir), &options).await?;
-                if !task.overlap_windows.is_empty() && separation_available.load(Ordering::Relaxed) {
-                    for (ov_index, ov) in task.overlap_windows.iter().enumerate() {
-                        let ov_frames = ov.end - ov.start;
-                        let rel_start = ov.start - task.range.start;
-                        let ov_rel_ms = rel_start as f64 / FRAMES_PER_MS as f64;
-                        let ov_clip = Clip {
-                            start_ms: task.clip.start_ms + ov_rel_ms * task.clip.pace,
-                            frames: ov_frames,
-                            ..task.clip.as_clip()
-                        };
-                        let ov_work = task.layer_work.join(format!("ov-{ov_index}"));
-                        tokio::fs::create_dir_all(&ov_work).await?;
-                        match voice_mix::extract_separated_pcm(&ov_clip, &job_dir, &ov_work, &options)
-                            .await
-                        {
-                            Ok(isolated_pcm) => {
-                                splice_isolated_window(
-                                    &mut base,
-                                    &isolated_pcm,
-                                    rel_start as usize,
-                                    ov_frames as usize,
-                                    ov.start > task.range.start,
-                                    ov.end < task.range.end,
-                                );
-                            }
-                            Err(error) => {
-                                tracing::warn!(%error, donor = %task.clip.path.display(), "Using donor audio on overlap window because vocal separation is unavailable");
-                                separation_available.store(false, Ordering::Relaxed);
-                                break;
-                            }
-                        }
-                    }
-                }
-                (base, false)
-            };
-            let mix_jp_bed = separated || !task.single_track;
-            let mix_jp_bed_fade = task.explicit_fade || task.track_num != 0;
-            Ok::<_, CalibrationError>(Layer {
-                samples,
-                range: task.range,
-                full_range: task.full_range,
-                fade_in: task.fade_in,
-                fade_out: task.fade_out,
-                mix_jp_bed,
-                mix_jp_bed_fade,
-                track_num: task.track_num,
-                depth: task.depth,
-            })
-        });
-    }
-    let mut layers = Vec::new();
-    while let Some(result) = set.join_next().await {
-        layers.push(result.map_err(io::Error::other)??);
-    }
-    layers.sort_by_key(|layer| layer.range.start);
+            dsp,
+        )),
+    )?;
     let gaps: Vec<_> = edl
         .segments
         .iter()
@@ -322,7 +166,11 @@ pub(super) async fn render(
                 let g_end = segment.dst_end_ms * FRAMES_PER_MS;
                 let bed_start = g_start.saturating_sub(first) as usize * 2;
                 let bed_end = g_end.saturating_sub(first) as usize * 2;
-                let bed_rms = slice_rms(bed_samples.get(bed_start..bed_end.min(bed_samples.len())).unwrap_or_default());
+                let bed_rms = slice_rms_with_envelope(
+                    bed_samples.get(bed_start..bed_end.min(bed_samples.len())).unwrap_or_default(),
+                    g_start.max(first),
+                    &envelope,
+                );
                 let neighbor_rms = neighbor_layer_rms(&layers, g_start, g_end);
                 if let Some(match_rms) = neighbor_rms {
                     let floor = match_rms.max(0.020);
@@ -344,6 +192,7 @@ pub(super) async fn render(
     pool.spawn(move || {
         let _ = tx.send(mix_layers(
             &bed_samples,
+            &envelope,
             &output,
             layers,
             gaps,
@@ -354,6 +203,357 @@ pub(super) async fn render(
     rx.await
         .map_err(|_| io::Error::other("layered mix worker cancelled"))??;
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn render_ru_layers(
+    edl: &Edl,
+    first: u64,
+    end: u64,
+    offset: f64,
+    slope: f64,
+    destinations: &[&Path],
+    job_dir: &Path,
+    work_dir: &Path,
+    options: &CalibrationOptions,
+    measure_loudness: bool,
+    dsp: super::RenderDsp,
+) -> Result<Vec<Layer>, CalibrationError> {
+    use tracing::Instrument;
+
+    let voice_list = voices(edl);
+        let unique_donors: Vec<PathBuf> = voice_list
+            .iter()
+            .filter_map(|voice| {
+                let range = first.max(voice.range.start)..end.min(voice.range.end);
+                if range.is_empty() {
+                    return None;
+                }
+                match &voice.segment.kind {
+                    EdlSegmentKind::Match { donor_file, .. } => Some(donor_file.clone()),
+                    EdlSegmentKind::Gap => None,
+                }
+            })
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let preloaded =
+            preload_donor_tracks(unique_donors, destinations, options, measure_loudness).await?;
+        let mut tracks = DonorTracks::new();
+        for voice in &voice_list {
+            if let EdlSegmentKind::Match { donor_file, .. } = &voice.segment.kind
+                && let Some(&info) = preloaded.get(donor_file)
+            {
+                tracks.insert(donor_file, info);
+            }
+        }
+
+        struct VoiceTask {
+            clip: OwnedClip,
+            layer_work: PathBuf,
+            range: Range<u64>,
+            full_range: Range<u64>,
+            fade_in: u64,
+            fade_out: u64,
+            isolated: bool,
+            single_track: bool,
+            track_num: u8,
+            explicit_fade: bool,
+            depth: f32,
+            overlap_windows: Vec<Range<u64>>,
+        }
+
+        async fn render_single_ru_layer(
+            task: VoiceTask,
+            workers: Arc<Semaphore>,
+            separation_available: Arc<AtomicBool>,
+            job_dir: PathBuf,
+            options: CalibrationOptions,
+            dsp: super::RenderDsp,
+        ) -> Result<Layer, CalibrationError> {
+            let _permit = workers
+                .acquire_owned()
+                .await
+                .map_err(|_| io::Error::other("layered render worker pool closed"))?;
+            let want_cache = dsp.leveling != super::Leveling::Off;
+            if want_cache && !task.isolated && task.overlap_windows.is_empty() {
+                let key = leveling::clip_leveling_key(
+                    &task.clip.path,
+                    task.clip.stream,
+                    task.clip.start_ms,
+                    task.clip.frames,
+                    task.clip.pace,
+                    task.clip.gain_db,
+                    false,
+                    &[],
+                    dsp.leveling,
+                    dsp.two_pass,
+                )
+                .await?;
+                if let Some(samples) = leveling::try_read_cached_leveled_clip(
+                    key,
+                    task.clip.frames,
+                    &job_dir,
+                    dsp.leveling,
+                )
+                .await
+                {
+                    let mix_jp_bed = !task.single_track;
+                    let mix_jp_bed_fade = task.explicit_fade || task.track_num != 0;
+                    return Ok(Layer {
+                        samples,
+                        range: task.range,
+                        full_range: task.full_range,
+                        fade_in: task.fade_in,
+                        fade_out: task.fade_out,
+                        mix_jp_bed,
+                        mix_jp_bed_fade,
+                        track_num: task.track_num,
+                        depth: task.depth,
+                    });
+                }
+            }
+
+            let (mut samples, separated) = if task.isolated
+                && separation_available.load(Ordering::Relaxed)
+            {
+                tokio::fs::create_dir_all(&task.layer_work).await?;
+                match voice_mix::extract_separated_pcm(
+                    &task.clip.as_clip(),
+                    &job_dir,
+                    &task.layer_work,
+                    &options,
+                    dsp.cached_stems_only,
+                )
+                .await
+                {
+                    Ok(pcm) => (pcm, true),
+                    Err(error) => {
+                        tracing::warn!(%error, donor = %task.clip.path.display(), "Using donor audio because vocal separation is unavailable");
+                        if !dsp.cached_stems_only {
+                            separation_available.store(false, Ordering::Relaxed);
+                        }
+                        (
+                            extract_pcm(&task.clip.as_clip(), Some(&job_dir), &options).await?,
+                            false,
+                        )
+                    }
+                }
+            } else {
+                let mut base = extract_pcm(&task.clip.as_clip(), Some(&job_dir), &options).await?;
+                if !task.overlap_windows.is_empty()
+                    && separation_available.load(Ordering::Relaxed)
+                {
+                    for (ov_index, ov) in task.overlap_windows.iter().enumerate() {
+                        let ov_frames = ov.end - ov.start;
+                        let rel_start = ov.start - task.range.start;
+                        let ov_rel_ms = rel_start as f64 / FRAMES_PER_MS as f64;
+                        let ov_clip = Clip {
+                            start_ms: task.clip.start_ms + ov_rel_ms * task.clip.pace,
+                            frames: ov_frames,
+                            ..task.clip.as_clip()
+                        };
+                        let ov_work = task.layer_work.join(format!("ov-{ov_index}"));
+                        tokio::fs::create_dir_all(&ov_work).await?;
+                        match voice_mix::extract_separated_pcm(
+                            &ov_clip,
+                            &job_dir,
+                            &ov_work,
+                            &options,
+                            dsp.cached_stems_only,
+                        )
+                        .await
+                        {
+                            Ok(isolated_pcm) => {
+                                splice_isolated_window(
+                                    &mut base,
+                                    &isolated_pcm,
+                                    rel_start as usize,
+                                    ov_frames as usize,
+                                    ov.start > task.range.start,
+                                    ov.end < task.range.end,
+                                );
+                            }
+                            Err(error) => {
+                                tracing::warn!(%error, donor = %task.clip.path.display(), "Using donor audio on overlap window because vocal separation is unavailable");
+                                if !dsp.cached_stems_only {
+                                    separation_available.store(false, Ordering::Relaxed);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                (base, false)
+            };
+            let key = if want_cache {
+                Some(
+                    leveling::clip_leveling_key(
+                        &task.clip.path,
+                        task.clip.stream,
+                        task.clip.start_ms,
+                        task.clip.frames,
+                        task.clip.pace,
+                        task.clip.gain_db,
+                        separated,
+                        &task.overlap_windows,
+                        dsp.leveling,
+                        dsp.two_pass,
+                    )
+                    .await?,
+                )
+            } else {
+                None
+            };
+            leveling::apply_and_cache_clip(
+                key,
+                &mut samples,
+                task.clip.frames,
+                &job_dir,
+                &task.layer_work,
+                "ru",
+                &options,
+                dsp.leveling,
+                dsp.two_pass,
+            )
+            .await?;
+            let mix_jp_bed = separated || !task.single_track;
+            let mix_jp_bed_fade = task.explicit_fade || task.track_num != 0;
+            Ok(Layer {
+                samples,
+                range: task.range,
+                full_range: task.full_range,
+                fade_in: task.fade_in,
+                fade_out: task.fade_out,
+                mix_jp_bed,
+                mix_jp_bed_fade,
+                track_num: task.track_num,
+                depth: task.depth,
+            })
+        }
+
+        let mut planned = Vec::new();
+        for (index, voice) in voice_list.into_iter().enumerate() {
+            let range = first.max(voice.range.start)..end.min(voice.range.end);
+            if range.is_empty() {
+                continue;
+            }
+            let segment = voice.segment;
+            let EdlSegmentKind::Match {
+                donor_file,
+                src_start_ms,
+                src_end_ms,
+                manual_offset_ms,
+                ..
+            } = &segment.kind
+            else {
+                unreachable!("only Match segments become voices")
+            };
+            let (clip, single_track) = donor_clip(
+                donor_file,
+                *src_start_ms,
+                *src_end_ms,
+                *manual_offset_ms,
+                segment.dst_start_ms,
+                segment.dst_end_ms,
+                range.start as f64 / FRAMES_PER_MS as f64,
+                segment.clamped_tempo_factor(),
+                range.end - range.start,
+                offset,
+                slope,
+                destinations,
+                options,
+                measure_loudness,
+                &mut tracks,
+            )
+            .await?;
+            let layer_work = work_dir.join(format!("voice-work-{index}"));
+            let isolated = segment.isolate_vocals
+                || segment.l_cut_tail_ms > 0
+                || (single_track && segment.tempo_factor > AUTO_ISOLATE_TEMPO);
+            planned.push(VoiceTask {
+                clip: OwnedClip::from_clip(&clip),
+                layer_work,
+                range,
+                full_range: voice.range,
+                fade_in: voice.fade_in,
+                fade_out: voice.fade_out,
+                isolated,
+                single_track,
+                track_num: segment.track,
+                explicit_fade: segment.fade_in_ms != 0 || segment.fade_out_ms != 0,
+                depth: if segment.ducking_db.is_finite() {
+                    -segment.ducking_db.clamp(-30.0, 0.0)
+                } else {
+                    -DEFAULT_DUCKING_DB
+                },
+                overlap_windows: Vec::new(),
+            });
+        }
+
+        let track0_ranges: Vec<Range<u64>> = planned
+            .iter()
+            .filter(|task| task.track_num == 0)
+            .map(|task| task.range.clone())
+            .collect();
+        for task in &mut planned {
+            assign_overlap_isolation(
+                task.track_num,
+                &task.range,
+                &mut task.isolated,
+                &mut task.overlap_windows,
+                &track0_ranges,
+            );
+        }
+
+        let workers = Arc::new(Semaphore::new(crate::effective_render_threads()));
+        let separation_available = Arc::new(AtomicBool::new(true));
+        let mut set = JoinSet::new();
+        for task in planned {
+            let workers = Arc::clone(&workers);
+            let separation_available = Arc::clone(&separation_available);
+            let job_dir = job_dir.to_owned();
+            let options = options.clone();
+            set.spawn(
+                render_single_ru_layer(
+                    task,
+                    workers,
+                    separation_available,
+                    job_dir,
+                    options,
+                    dsp,
+                )
+                .in_current_span(),
+            );
+        }
+        let mut layers = Vec::new();
+        while let Some(result) = set.join_next().await {
+            layers.push(result.map_err(io::Error::other)??);
+        }
+        layers.sort_by_key(|layer| layer.range.start);
+        Ok(layers)
+}
+
+fn slice_rms_with_envelope(samples: &[f32], start_frame: u64, envelope: &[EnvelopePoint]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    if envelope.is_empty() {
+        return slice_rms(samples);
+    }
+    let mut env_idx = 0usize;
+    let sum: f64 = samples
+        .chunks_exact(2)
+        .enumerate()
+        .map(|(idx, stereo)| {
+            let time_ms = (start_frame + idx as u64) as f64 / FRAMES_PER_MS as f64;
+            let gain = f64::from(eval_envelope_cursor(envelope, &mut env_idx, time_ms));
+            let l = f64::from(stereo[0]) * gain;
+            let r = f64::from(stereo[1]) * gain;
+            l * l + r * r
+        })
+        .sum();
+    (sum / samples.len() as f64).sqrt() as f32
 }
 
 fn slice_rms(samples: &[f32]) -> f32 {
@@ -484,15 +684,46 @@ fn gain(layer: &Layer, frame: u64) -> f32 {
         * ramp(layer.full_range.end - 1 - frame, layer.fade_out)
 }
 
+#[inline]
+fn eval_envelope_cursor(points: &[EnvelopePoint], idx: &mut usize, time_ms: f64) -> f32 {
+    if points.is_empty() || !time_ms.is_finite() {
+        return 1.0;
+    }
+    if points.len() == 1 || time_ms <= points[0].time_ms as f64 {
+        return points[0].gain.clamp(0.0, 1.0);
+    }
+    let last = &points[points.len() - 1];
+    if time_ms >= last.time_ms as f64 {
+        return last.gain.clamp(0.0, 1.0);
+    }
+    while *idx + 1 < points.len() && (points[*idx + 1].time_ms as f64) <= time_ms {
+        *idx += 1;
+    }
+    let left = &points[*idx];
+    let right = &points[(*idx + 1).min(points.len() - 1)];
+    let span = right.time_ms.saturating_sub(left.time_ms) as f64;
+    if span <= 0.0 {
+        return right.gain.clamp(0.0, 1.0);
+    }
+    let t = ((time_ms - left.time_ms as f64) / span).clamp(0.0, 1.0);
+    let left_g = f64::from(left.gain.clamp(0.0, 1.0));
+    let right_g = f64::from(right.gain.clamp(0.0, 1.0));
+    (left_g + (right_g - left_g) * t).clamp(0.0, 1.0) as f32
+}
+
 fn mix_layers(
     bed: &[f32],
+    envelope: &[EnvelopePoint],
     output: &Path,
     layers: Vec<Layer>,
     gaps: Vec<(Range<u64>, f32)>,
     frames: Range<u64>,
     keep_from: u64,
 ) -> io::Result<()> {
-    let mut output = BufWriter::new(File::create(output)?);
+    const DB_TO_LN: f32 = std::f32::consts::LN_10 / 20.0;
+    const CHUNK_BYTES: usize = 128 * 1024;
+    let mut output = BufWriter::with_capacity(1024 * 1024, File::create(output)?);
+    let mut out_buf = Vec::with_capacity(CHUNK_BYTES);
     let mut pending = layers.into_iter().peekable();
     let mut gaps = gaps.into_iter().peekable();
     let mut active: Vec<Layer> = Vec::new();
@@ -506,6 +737,7 @@ fn mix_layers(
     let mut depth = -DEFAULT_DUCKING_DB;
     let mut attenuate = 0.0_f32;
     let mut secondary_trim_db = 0.0_f32;
+    let mut env_idx = 0usize;
     let bed_origin = frames.start;
     for frame in frames {
         active.retain(|layer| frame < layer.range.end);
@@ -537,12 +769,20 @@ fn mix_layers(
         } else {
             0.0
         };
-        secondary_trim_db += (if target_trim_db > secondary_trim_db {
-            trim_attack
+        if target_trim_db != 0.0 || secondary_trim_db > 1e-6 {
+            secondary_trim_db += (if target_trim_db > secondary_trim_db {
+                trim_attack
+            } else {
+                trim_release
+            }) * (target_trim_db - secondary_trim_db);
         } else {
-            trim_release
-        }) * (target_trim_db - secondary_trim_db);
-        let secondary_trim = 10.0_f32.powf(-secondary_trim_db / 20.0);
+            secondary_trim_db = 0.0;
+        }
+        let secondary_trim = if secondary_trim_db > 0.0 {
+            (-secondary_trim_db * DB_TO_LN).exp()
+        } else {
+            1.0
+        };
 
         let mut voice = [0.0; 2];
         let mut frame_power = 0.0;
@@ -566,9 +806,21 @@ fn mix_layers(
         if frame_power > 1e-8 {
             depth = weighted_depth / frame_power;
         }
-        power += detector * (frame_power - power);
-        let target = ((power.sqrt() - 0.006) / (0.04 - 0.006)).clamp(0.0, 1.0) * depth;
-        attenuate += (if target > attenuate { attack } else { release }) * (target - attenuate);
+        if frame_power != 0.0 || power > 1e-12 {
+            power += detector * (frame_power - power);
+        } else {
+            power = 0.0;
+        }
+        let target = if power > 3.6e-5 {
+            ((power.sqrt() - 0.006) / (0.04 - 0.006)).clamp(0.0, 1.0) * depth
+        } else {
+            0.0
+        };
+        if target != 0.0 || attenuate > 1e-6 {
+            attenuate += (if target > attenuate { attack } else { release }) * (target - attenuate);
+        } else {
+            attenuate = 0.0;
+        }
         if frame >= keep_from {
             let bed_idx = (frame - bed_origin) as usize * 2;
             let need_bed = active.is_empty()
@@ -580,7 +832,17 @@ fn mix_layers(
                     .peek()
                     .filter(|(range, _)| range.contains(&frame))
                     .map_or(1.0, |(_, gain)| *gain);
-                let bed_gain = 10.0_f32.powf(-attenuate / 20.0) * gap_gain;
+                let env_gain = if envelope.is_empty() {
+                    1.0
+                } else {
+                    eval_envelope_cursor(envelope, &mut env_idx, frame as f64 / FRAMES_PER_MS as f64)
+                };
+                let duck_gain = if attenuate > 0.0 {
+                    (-attenuate * DB_TO_LN).exp()
+                } else {
+                    1.0
+                };
+                let bed_gain = duck_gain * gap_gain * env_gain;
                 let jp_l = bed.get(bed_idx).copied().unwrap_or(0.0);
                 let jp_r = bed.get(bed_idx + 1).copied().unwrap_or(0.0);
                 [jp_l * bed_gain, jp_r * bed_gain]
@@ -593,9 +855,16 @@ fn mix_layers(
             let scale = if peak > 0.92 { 0.92 / peak } else { 1.0 };
             let left = raw_l * scale;
             let right = raw_r * scale;
-            output.write_all(&left.to_le_bytes())?;
-            output.write_all(&right.to_le_bytes())?;
+            out_buf.extend_from_slice(&left.to_le_bytes());
+            out_buf.extend_from_slice(&right.to_le_bytes());
+            if out_buf.len() >= CHUNK_BYTES {
+                output.write_all(&out_buf)?;
+                out_buf.clear();
+            }
         }
+    }
+    if !out_buf.is_empty() {
+        output.write_all(&out_buf)?;
     }
     output.flush()
 }
@@ -656,6 +925,7 @@ mod tests {
         clip.isolate_vocals = true;
         let edl = Edl {
             segments: vec![clip, EdlSegment::new(1_500, 3_000, EdlSegmentKind::Gap)],
+            ..Default::default()
         };
 
         let built = voices(&edl);
@@ -677,6 +947,7 @@ mod tests {
         };
         mix_layers(
             &bed_samples,
+            &[],
             &output_path,
             vec![layer],
             Vec::new(),
@@ -730,6 +1001,7 @@ mod tests {
         seg1.track = 1;
         let edl = Edl {
             segments: vec![seg0, seg1],
+            ..Default::default()
         };
 
         let built = voices(&edl);
@@ -799,6 +1071,7 @@ mod tests {
         };
         mix_layers(
             &bed_samples,
+            &[],
             &output_path,
             vec![layer0, layer1],
             Vec::new(),

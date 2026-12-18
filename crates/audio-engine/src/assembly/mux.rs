@@ -10,6 +10,7 @@ pub(super) async fn archival(
     source: &media::Media,
     pcm: &Path,
     output: &Path,
+    existing_video: Option<&Path>,
     options: &CalibrationOptions,
 ) -> Result<(), CalibrationError> {
     let attachment_dir = (!source.attachments.is_empty())
@@ -24,7 +25,7 @@ pub(super) async fn archival(
         None => Vec::new(),
     };
 
-    let repair_video = video_needs_timestamp_repair(reference, options).await;
+    let repair_video = existing_video.is_none() && video_needs_timestamp_repair(reference, options).await;
 
     let mut command = ffmpeg(options);
     command
@@ -33,10 +34,20 @@ pub(super) async fn archival(
         .arg("-itsoffset")
         .arg(format!("{:.6}", source.origin_ms / 1000.0))
         .args(["-f", "f32le", "-ar", "48000", "-ch_layout", "stereo", "-i"])
-        .arg(pcm)
+        .arg(pcm);
+    if let Some(video) = existing_video {
+        let started = std::time::Instant::now();
+        let shift = media::copied_audio_shift_seconds(reference, video, options).await?;
+        tracing::debug!(elapsed_ms = started.elapsed().as_millis() as u64, "ffprobe: смещение временных меток для копирования видео");
+        command.arg("-itsoffset").arg(format!("{shift:.6}")).arg("-i").arg(video);
+    }
+    if existing_video.is_some() {
+        command.args(["-map", "2:v", "-map", "0", "-map", "-0:v"]);
+    } else {
+        command.args(["-map", "0"]);
+    }
+    command
         .args([
-            "-map",
-            "0",
             // FFmpeg 9+ fails when copying attachment streams directly into Matroska;
             // re-attach them via `-attach` instead.
             "-map",

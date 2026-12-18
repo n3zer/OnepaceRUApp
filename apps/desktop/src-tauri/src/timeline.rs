@@ -7,7 +7,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use audio_engine::{CalibrationOptions, assembly::FINAL_MKV_FILE, media};
-use core_types::{Edl, EdlSegment, EdlSegmentKind, Manifest};
+use core_types::{Edl, EdlSegment, EdlSegmentKind, EnvelopePoint, Manifest};
 use serde::{Deserialize, Serialize};
 use tauri::Emitter;
 
@@ -71,6 +71,9 @@ pub(crate) struct PlayerTimelineData {
     pub job_id: String,
     pub duration_ms: u64,
     pub segments: Vec<EdlSegment>,
+    pub jp_volume_envelope: Vec<EnvelopePoint>,
+    pub reviewed_risks: BTreeSet<u64>,
+    pub audio_leveling: audio_engine::assembly::Leveling,
     pub subtitles: Vec<SubtitleEvent>,
     pub markers: Vec<TimelineMarker>,
     pub waveform: WaveformPeaks,
@@ -97,6 +100,8 @@ pub(crate) struct PreviewSliceView {
 #[derive(Serialize, Deserialize)]
 struct TimelineCache {
     stamp: String,
+    #[serde(default)]
+    source_stamp: String,
     duration_ms: u64,
     subtitles: Vec<SubtitleEvent>,
     waveform: WaveformPeaks,
@@ -169,7 +174,10 @@ pub(crate) async fn transcribe(
             "The EDL changed during transcription. Try again."
         );
         crate::validate_edl(&updated)?;
+        let previous: EditableEdl = serde_json::from_slice(&original)?;
         let document = EditableEdl {
+            reviewed_risks: previous.reviewed_risks,
+            audio_leveling: previous.audio_leveling,
             fixed_cut_indices: (0..updated.segments.len().saturating_sub(1)).collect(),
             edl: updated,
             transcribed_phrases: true,
@@ -202,6 +210,9 @@ pub(crate) async fn load_timeline_data_with_progress(
     progress: Option<&Progress<'_>>,
 ) -> Result<PlayerTimelineData> {
     let segments = edl.map(|edl| edl.segments.clone()).unwrap_or_default();
+    let jp_volume_envelope = edl
+        .map(|edl| core_types::normalize_jp_volume_envelope(&edl.jp_volume_envelope))
+        .unwrap_or_default();
 
     let final_mkv = dir.join(FINAL_MKV_FILE);
     let one_pace = manifest
@@ -233,20 +244,26 @@ pub(crate) async fn load_timeline_data_with_progress(
     } else {
         (donor.clone(), donor_hint)
     };
-    let sub_source = if final_mkv.is_file() {
-        Some(final_mkv.clone())
-    } else {
-        one_pace.clone()
-    };
+    // The archival mux copies these streams from One Pace.
+    let sub_source = jp_source.as_deref();
 
     let stamp = build_stamp(
         jp_source.as_deref(),
         ru_source.as_deref(),
-        sub_source.as_deref(),
+        sub_source,
         duration_ms,
         dir,
         &donor_files,
         (jp_hint, ru_hint, donor_hint),
+    );
+    let source_stamp = build_stamp(
+        jp_source.as_deref(),
+        None,
+        sub_source,
+        duration_ms,
+        dir,
+        &donor_files,
+        (jp_hint, None, donor_hint),
     );
     let cache_path = dir.join(CACHE_FILE);
     let read_path = cache_path.clone();
@@ -256,68 +273,78 @@ pub(crate) async fn load_timeline_data_with_progress(
             .flatten()
     })
     .await?;
-    if let Some(cached) = cached
-        && cached.stamp == stamp
-    {
-        append_gap_markers(&segments, cached.duration_ms, &mut markers);
-        markers.sort_by_key(|marker| marker.timestamp_ms);
-        return Ok(PlayerTimelineData {
-            job_id,
-            duration_ms: cached.duration_ms,
-            segments,
-            subtitles: cached.subtitles,
-            markers,
-            waveform: cached.waveform,
-            donor_audio: cached.donor_audio,
-        });
-    }
+    let reuse_source_waveforms = one_pace.is_some() && manifest
+        .and_then(|item| item.metadata.get("reuse_timeline_waveforms"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let cached = match cached {
+        Some(cached) if cached.stamp == stamp
+            || (reuse_source_waveforms && cached.source_stamp == source_stamp) =>
+        {
+            tracing::debug!(path = %cache_path.display(), "Осциллограммы загружены из кэша");
+            append_gap_markers(&segments, cached.duration_ms, &mut markers);
+            markers.sort_by_key(|marker| marker.timestamp_ms);
+            return Ok(PlayerTimelineData {
+                job_id,
+                duration_ms: cached.duration_ms,
+                segments,
+                jp_volume_envelope,
+                reviewed_risks: BTreeSet::new(),
+                audio_leveling: Default::default(),
+                subtitles: cached.subtitles,
+                markers,
+                waveform: cached.waveform,
+                donor_audio: cached.donor_audio,
+            });
+        }
+        other => other.filter(|cached| cached.source_stamp == source_stamp),
+    };
 
     if let Some(progress) = progress {
-        progress.emit(20, "Probing reference media", "CPU");
+        progress.emit(20, "Чтение параметров исходного файла", "CPU");
     }
     let options = CalibrationOptions {
         ffprobe: crate::settings::resolve_tool_executable("ffprobe"),
         ..Default::default()
     };
-    let reference_duration = match jp_source.as_deref() {
-        Some(path) => media::stream_metadata(path, &options)
-            .await
-            .ok()
-            .and_then(|probe| {
-                probe
-                    .format
-                    .as_ref()?
-                    .duration
-                    .as_deref()?
-                    .parse::<f64>()
-                    .ok()
-            })
-            .filter(|value| value.is_finite() && *value > 0.0)
-            .map_or(0, |value| (value * 1000.0).ceil() as u64),
-        None => 0,
+    let reference_duration = if let Some(cached) = &cached {
+        cached.duration_ms
+    } else {
+        match jp_source.as_deref() {
+            Some(path) => media::stream_metadata(path, &options)
+                .await
+                .ok()
+                .and_then(|probe| {
+                    probe.format.as_ref()?.duration.as_deref()?.parse::<f64>().ok()
+                })
+                .filter(|value| value.is_finite() && *value > 0.0)
+                .map_or(0, |value| (value * 1000.0).ceil() as u64),
+            None => 0,
+        }
     };
     let duration_ms = duration_ms.max(reference_duration);
     let bucket_ms = 50;
     if let Some(progress) = progress {
-        progress.emit(35, "Extracting waveform peaks and subtitles", "CPU");
+        progress.emit(35, "Загрузка осциллограмм и субтитров", "CPU");
     }
-    let (subtitles, jp_audio, ru_audio, donor_audio) = tokio::try_join!(
-        extract_subtitles(sub_source.as_deref()),
-        extract_waveform(
-            jp_source.as_deref(),
-            &["ja", "jp", "jpn"],
-            jp_hint,
-            false,
-            bucket_ms
-        ),
-        extract_waveform(
-            ru_source.as_deref(),
-            &["ru", "rus"],
-            ru_hint,
-            true,
-            bucket_ms
-        ),
-        extract_donor_audio(dir, &donor_files, donor_hint),
+    let unchanged_sources = async {
+        if let Some(cached) = cached {
+            let jp_audio = DonorAudio {
+                duration_ms: cached.duration_ms,
+                bucket_ms,
+                peaks: cached.waveform.jp,
+            };
+            return Ok((cached.subtitles, jp_audio, cached.donor_audio));
+        }
+        tokio::try_join!(
+            extract_subtitles(sub_source),
+            extract_waveform(jp_source.as_deref(), &["ja", "jp", "jpn"], jp_hint, false, bucket_ms),
+            extract_donor_audio(dir, &donor_files, donor_hint),
+        )
+    };
+    let ((subtitles, jp_audio, donor_audio), ru_audio) = tokio::try_join!(
+        unchanged_sources,
+        extract_waveform(ru_source.as_deref(), &["ru", "rus"], ru_hint, true, bucket_ms),
     )?;
 
     let duration_ms = duration_ms.max(jp_audio.duration_ms).max(ru_audio.duration_ms);
@@ -335,11 +362,12 @@ pub(crate) async fn load_timeline_data_with_progress(
         ru,
     };
     if let Some(progress) = progress {
-        progress.emit(90, "Caching waveform peaks", "CPU");
+        progress.emit(90, "Сохранение осциллограмм", "CPU");
     }
     if donor_audio.len() == donor_files.len() {
         let cache = TimelineCache {
             stamp,
+            source_stamp,
             duration_ms,
             subtitles: subtitles.clone(),
             waveform: waveform.clone(),
@@ -358,6 +386,9 @@ pub(crate) async fn load_timeline_data_with_progress(
         job_id,
         duration_ms,
         segments,
+        jp_volume_envelope,
+        reviewed_risks: BTreeSet::new(),
+        audio_leveling: Default::default(),
         subtitles,
         markers,
         waveform,

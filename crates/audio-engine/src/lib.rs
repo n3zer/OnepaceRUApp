@@ -17,8 +17,10 @@ use thiserror::Error;
 use tokio::fs;
 
 pub mod assembly;
+pub mod donor_resolver;
 pub mod healing;
 pub mod media;
+pub mod models;
 pub mod safe_cut;
 pub mod transcription;
 pub mod vocal_separation;
@@ -72,6 +74,7 @@ pub struct RuntimeSettings {
     pub render_threads: usize,
     pub pcm_cache_max_mb: usize,
     pub generate_telegram_mp4: bool,
+    pub models_dir: String,
 }
 
 impl Default for RuntimeSettings {
@@ -88,6 +91,7 @@ impl RuntimeSettings {
             render_threads: normalized.render_threads,
             pcm_cache_max_mb: normalized.pcm_cache_max_mb,
             generate_telegram_mp4: normalized.generate_telegram_mp4,
+            models_dir: normalized.models_dir,
         }
     }
 }

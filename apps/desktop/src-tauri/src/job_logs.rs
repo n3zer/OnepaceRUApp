@@ -18,8 +18,9 @@ use tauri::{Emitter, State, WebviewWindow};
 use tracing::{
     Event, Level, Subscriber,
     field::{Field, Visit},
+    span::{Attributes, Id},
 };
-use tracing_subscriber::{Layer, layer::Context as LayerContext, prelude::*};
+use tracing_subscriber::{Layer, layer::Context as LayerContext, prelude::*, registry::LookupSpan};
 
 use crate::{BridgeResult, Dashboard, bridge, find_job};
 
@@ -170,9 +171,22 @@ pub(super) fn install_tracing() -> Result<()> {
 
 struct JobLayer;
 
-impl<S: Subscriber> Layer<S> for JobLayer {
-    fn on_event(&self, event: &Event<'_>, _: LayerContext<'_, S>) {
-        let _ = STAGE_LOG.try_with(|log| {
+impl<S: Subscriber + for<'lookup> LookupSpan<'lookup>> Layer<S> for JobLayer {
+    fn on_new_span(&self, attributes: &Attributes<'_>, id: &Id, context: LayerContext<'_, S>) {
+        if attributes.metadata().name() == "job_stage"
+            && let Some(span) = context.span(id)
+            && let Ok(log) = STAGE_LOG.try_with(Clone::clone)
+        {
+            span.extensions_mut().insert(log);
+        }
+    }
+
+    fn on_event(&self, event: &Event<'_>, context: LayerContext<'_, S>) {
+        let log = STAGE_LOG.try_with(Clone::clone).ok().or_else(|| {
+            context.event_scope(event)?
+                .find_map(|span| span.extensions().get::<JobLog>().cloned())
+        });
+        if let Some(log) = log {
             let level = match *event.metadata().level() {
                 Level::ERROR => LogLevel::Error,
                 Level::WARN => LogLevel::Warn,
@@ -192,7 +206,7 @@ impl<S: Subscriber> Layer<S> for JobLayer {
                 source,
                 &format!("{}{}", fields.message, fields.extra),
             );
-        });
+        }
     }
 }
 

@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { CircleAlert, Film, Image as ImageIcon, LoaderCircle, Maximize2, Play, RotateCcw, Scissors, SlidersHorizontal, Sparkles, X } from 'lucide-react'
 import { api, type MediaKind, type QaView, type TimelineMarker } from './api'
+import { pluralRu } from './ui-locale'
 
 export type QaTab = 'findings' | 'visuals' | 'edl'
 
@@ -12,8 +13,8 @@ export function formatTimecodeMs(ms: number) {
 
 function formatRms(rms: number | null) {
   if (rms == null) return '—'
-  if (rms <= 0.00001) return '-∞ dBFS'
-  return `${(20 * Math.log10(rms)).toFixed(1)} dBFS`
+  if (rms <= 0.00001) return '-∞ дБFS'
+  return `${(20 * Math.log10(rms)).toFixed(1)} дБFS`
 }
 
 export function QaInspector({
@@ -138,24 +139,26 @@ export function QaInspector({
     }
   }
 
+  const reviewed = new Set(data.reviewed_risks)
+  const riskyCount = data.markers.filter((marker) => marker.code === 'RISKY_CUT' && !reviewed.has(marker.timestamp_ms)).length
   const effectiveGlobalMs = data.calibrated_global_offset_ms + data.manual_global_offset_ms + offsetDelta
 
   return <div className="qa-inspector">
     {data.report && <dl className="qa-metrics">
-      <div><dt>QA score</dt><dd>{data.report.quality_score}<small> / 100</small></dd></div>
-      <div><dt>Coverage</dt><dd>{data.report.qa.coverage_pct.toFixed(1)}%</dd></div>
-      <div><dt>Risky cuts</dt><dd className={data.report.critical_risky_cuts > 0 ? 'metric-warn' : undefined}>{data.report.critical_risky_cuts}</dd></div>
+      <div><dt>Оценка QA</dt><dd>{data.report.quality_score}<small> / 100</small></dd></div>
+      <div><dt>Покрытие</dt><dd>{data.report.qa.coverage_pct.toFixed(1)}%</dd></div>
+      <div><dt>Опасные склейки</dt><dd className={riskyCount > 0 ? 'metric-warn' : undefined}>{riskyCount}</dd></div>
     </dl>}
 
-    <div className="qa-media-actions" role="group" aria-label="QA playback targets">
+    <div className="qa-media-actions" role="group" aria-label="Источники воспроизведения QA">
       <button
         type="button"
         className={`secondary-button ${activeMediaKind === 'qa_reel' ? 'active-target' : ''}`}
         disabled={!data.artifacts.qa_reel || busyRebuilding}
         onClick={() => void runMediaAction(onPlayQaReel)}
-        title={data.artifacts.qa_reel ? 'Play the QA reel in libmpv' : 'A QA reel is available for risky cuts and gap transitions'}
+        title={data.artifacts.qa_reel ? 'Открыть нарезку QA в libmpv' : 'Нарезка QA доступна при наличии опасных склеек или пропусков'}
       >
-        <Film size={15} /> Play QA Reel
+        <Film size={15} /> Нарезка QA
       </button>
       <button
         type="button"
@@ -163,46 +166,46 @@ export function QaInspector({
         disabled={!data.artifacts.final_mkv || busyRebuilding}
         onClick={() => void runMediaAction(onPlayFinal)}
       >
-        <Play size={14} /> Play Final MKV
+        <Play size={14} /> Итоговый MKV
       </button>
     </div>
 
     {busyRebuilding && <div className="qa-rebuild-banner" role="status">
       <LoaderCircle size={15} className="animate-spin" />
-      <span>Rebuilding audio track & auditing QA… Player will reload automatically.</span>
+      <span>Пересборка аудиодорожки и проверка QA… Плеер обновится автоматически.</span>
     </div>}
 
     {actionError && <div className="qa-inline-error" role="alert"><CircleAlert size={15} /><span>{actionError}</span></div>}
 
-    <div className="qa-tabs" role="tablist" aria-label="QA debugging sections">
+    <div className="qa-tabs" role="tablist" aria-label="Разделы инспектора QA">
       <button type="button" role="tab" aria-selected={tab === 'findings'} className={tab === 'findings' ? 'selected' : ''} onClick={() => setTab('findings')}>
-        Findings <span>{data.issues.length || data.markers.length}</span>
+        Замечания <span>{data.issues.length || data.markers.length}</span>
       </button>
       <button type="button" role="tab" aria-selected={tab === 'visuals'} className={tab === 'visuals' ? 'selected' : ''} onClick={() => setTab('visuals')}>
-        <ImageIcon size={13} /> Visuals
+        <ImageIcon size={13} /> Графики
       </button>
       <button type="button" role="tab" aria-selected={tab === 'edl'} className={tab === 'edl' ? 'selected' : ''} onClick={() => setTab('edl')}>
-        <SlidersHorizontal size={13} /> EDL & Offset <span>{data.cuts.length}</span>
+        <SlidersHorizontal size={13} /> EDL и сдвиг <span>{data.cuts.length}</span>
       </button>
     </div>
 
     {tab === 'findings' && <div className="qa-tab-panel" role="tabpanel">
-      {activeMarker && <div className="highlighted-issue" role="region" aria-label="Selected marker details">
+      {activeMarker && !reviewed.has(activeMarker.timestamp_ms) && <div className="highlighted-issue" role="region" aria-label="Детали выбранной метки">
         <div className="highlighted-issue-head">
           <span className="risky-badge">{activeMarker.code.replaceAll('_', ' ')}</span>
           <code>{formatTimecodeMs(activeMarker.timestamp_ms)}</code>
-          <small>Review from {formatTimecodeMs(Math.max(0, activeMarker.timestamp_ms - 2_000))}</small>
+          <small>Проверка с {formatTimecodeMs(Math.max(0, activeMarker.timestamp_ms - 2_000))}</small>
         </div>
         <p>{activeMarker.message}</p>
         {(activeMarker.pre_rms_50ms != null || activeMarker.post_rms_50ms != null) && (
           <div className="rms-readout">
-            <span>Pre-cut 50ms: <b>{formatRms(activeMarker.pre_rms_50ms)}</b></span>
-            <span>Post-cut 50ms: <b>{formatRms(activeMarker.post_rms_50ms)}</b></span>
+            <span>До склейки (50 мс): <b>{formatRms(activeMarker.pre_rms_50ms)}</b></span>
+            <span>После склейки (50 мс): <b>{formatRms(activeMarker.post_rms_50ms)}</b></span>
           </div>
         )}
         {activeMarker.cut_index != null && (
           <button type="button" className="text-button" onClick={() => setTab('edl')}>
-            <Scissors size={13} /> Nudge Cut #{activeMarker.cut_index + 1} boundary
+            <Scissors size={13} /> Сдвинуть границу склейки #{activeMarker.cut_index + 1}
           </button>
         )}
       </div>}
@@ -210,11 +213,11 @@ export function QaInspector({
       {data.markers.length > 0 || data.issues.length > 0 ? <ul className="finding-list">
         {data.markers.map((marker) => {
           const isSelected = marker.id === activeMarkerId
-          return <li key={marker.id} className={`${isSelected ? 'selected-finding' : ''} ${marker.code === 'RISKY_CUT' ? 'risky-finding' : ''}`}>
+          return <li key={marker.id} className={`${isSelected ? 'selected-finding' : ''} ${marker.code === 'RISKY_CUT' && !reviewed.has(marker.timestamp_ms) ? 'risky-finding' : ''}`}>
             <button type="button" className="finding-trigger" onClick={() => onSelectMarker(marker)}>
               <div>
                 <strong>{marker.code.replaceAll('_', ' ')}</strong>
-                <span>{formatTimecodeMs(marker.timestamp_ms)} · Seek -2s</span>
+                <span>{formatTimecodeMs(marker.timestamp_ms)} · {reviewed.has(marker.timestamp_ms) ? 'Риск проверен' : 'Перейти -2 с'}</span>
               </div>
               <p>{marker.message}</p>
             </button>
@@ -226,48 +229,48 @@ export function QaInspector({
             <p>{issue.message}</p>
           </li>
         ))}
-      </ul> : <p className="dialog-empty">{data.report ? 'No QA findings for this job.' : 'QA findings will appear after auditing.'}</p>}
+      </ul> : <p className="dialog-empty">{data.report ? 'Замечаний QA по этой задаче нет.' : 'Замечания QA появятся после аудита.'}</p>}
     </div>}
 
     {tab === 'visuals' && <div className="qa-tab-panel qa-visuals-panel" role="tabpanel">
-      {loadingVisuals && <div className="visual-loading"><LoaderCircle size={18} className="animate-spin" /><span>Rendering QA diagnostics…</span></div>}
+      {loadingVisuals && <div className="visual-loading"><LoaderCircle size={18} className="animate-spin" /><span>Загрузка графиков QA…</span></div>}
 
       <section className="visual-card">
         <header>
-          <div><strong>Match Plot</strong><span>match_plot.png</span></div>
-          {plotSrc && <button type="button" className="icon-button" aria-label="Expand match_plot.png" onClick={() => setExpandedVisual({ title: 'match_plot.png', src: plotSrc })}><Maximize2 size={14} /></button>}
+          <div><strong>График совпадений</strong><span>match_plot.png</span></div>
+          {plotSrc && <button type="button" className="icon-button" aria-label="Развернуть match_plot.png" onClick={() => setExpandedVisual({ title: 'match_plot.png', src: plotSrc })}><Maximize2 size={14} /></button>}
         </header>
         {plotSrc ? (
-          <img src={plotSrc} alt="EDL destination-to-donor match plot" onClick={() => setExpandedVisual({ title: 'match_plot.png', src: plotSrc })} />
-        ) : !loadingVisuals && <p className="visual-empty">match_plot.png is unavailable until matching completes.</p>}
+          <img src={plotSrc} alt="График сопоставления EDL с донором" onClick={() => setExpandedVisual({ title: 'match_plot.png', src: plotSrc })} />
+        ) : !loadingVisuals && <p className="visual-empty">match_plot.png будет доступен после завершения сверки.</p>}
       </section>
 
       <section className="visual-card">
         <header>
-          <div><strong>Cuts Contact Sheet</strong><span>cuts_contact_sheet.jpg</span></div>
-          {sheetSrc && <button type="button" className="icon-button" aria-label="Expand cuts_contact_sheet.jpg" onClick={() => setExpandedVisual({ title: 'cuts_contact_sheet.jpg', src: sheetSrc })}><Maximize2 size={14} /></button>}
+          <div><strong>Раскадровка склеек</strong><span>cuts_contact_sheet.jpg</span></div>
+          {sheetSrc && <button type="button" className="icon-button" aria-label="Развернуть cuts_contact_sheet.jpg" onClick={() => setExpandedVisual({ title: 'cuts_contact_sheet.jpg', src: sheetSrc })}><Maximize2 size={14} /></button>}
         </header>
         {sheetSrc ? (
-          <img src={sheetSrc} alt="Before and after frame transitions across EDL cuts" onClick={() => setExpandedVisual({ title: 'cuts_contact_sheet.jpg', src: sheetSrc })} />
-        ) : !loadingVisuals && <p className="visual-empty">cuts_contact_sheet.jpg is unavailable for this job.</p>}
+          <img src={sheetSrc} alt="Кадры до и после склеек EDL" onClick={() => setExpandedVisual({ title: 'cuts_contact_sheet.jpg', src: sheetSrc })} />
+        ) : !loadingVisuals && <p className="visual-empty">cuts_contact_sheet.jpg недоступен для этой задачи.</p>}
       </section>
     </div>}
 
     {tab === 'edl' && <div className="qa-tab-panel qa-edl-panel" role="tabpanel">
-      <section className="offset-box" aria-label="Global audio offset adjustment">
+      <section className="offset-box" aria-label="Общий сдвиг аудиодорожки">
         <div className="offset-head">
           <div>
-            <strong>Global audio offset</strong>
-            <span>Calibrated {data.calibrated_global_offset_ms >= 0 ? '+' : ''}{data.calibrated_global_offset_ms.toFixed(1)} ms · Manual {data.manual_global_offset_ms >= 0 ? '+' : ''}{data.manual_global_offset_ms} ms</span>
+            <strong>Общий сдвиг аудио</strong>
+            <span>Калибр. {data.calibrated_global_offset_ms >= 0 ? '+' : ''}{data.calibrated_global_offset_ms.toFixed(1)} мс · Ручной {data.manual_global_offset_ms >= 0 ? '+' : ''}{data.manual_global_offset_ms} мс</span>
           </div>
           <code className={offsetDelta !== 0 ? 'edited-val' : ''}>
-            {effectiveGlobalMs >= 0 ? '+' : ''}{effectiveGlobalMs.toFixed(1)} ms
+            {effectiveGlobalMs >= 0 ? '+' : ''}{effectiveGlobalMs.toFixed(1)} мс
           </code>
         </div>
         <div className="offset-controls">
           <input
             type="range"
-            aria-label="Global offset delta in milliseconds"
+            aria-label="Изменение общего сдвига в миллисекундах"
             min={-2000}
             max={2000}
             step={10}
@@ -277,7 +280,7 @@ export function QaInspector({
           />
           <input
             type="number"
-            aria-label="Global offset delta ms input"
+            aria-label="Ввод общего сдвига в мс"
             min={-5000}
             max={5000}
             step={10}
@@ -294,16 +297,16 @@ export function QaInspector({
               disabled={busyRebuilding}
               onClick={() => setOffsetDelta((current) => step === 0 ? 0 : current + step)}
             >
-              {step === 0 ? 'Reset Δ' : `${step > 0 ? '+' : ''}${step}ms`}
+              {step === 0 ? 'Сброс Δ' : `${step > 0 ? '+' : ''}${step} мс`}
             </button>
           ))}
         </div>
       </section>
 
-      <section className="cuts-box" aria-label="Per-cut boundary nudges">
+      <section className="cuts-box" aria-label="Подстройка границ склеек">
         <div className="cuts-heading">
-          <strong>Per-cut boundary nudge (-500ms .. +500ms)</strong>
-          <span>{data.cuts.length} {data.cuts.length === 1 ? 'cut' : 'cuts'} in edl.json</span>
+          <strong>Сдвиг границ склеек (-500 .. +500 мс)</strong>
+          <span>{data.cuts.length} {pluralRu(data.cuts.length, 'склейка', 'склейки', 'склеек')} в edl.json</span>
         </div>
         {data.cuts.length ? <ul className="cut-list">
           {data.cuts.map((cut) => {
@@ -313,9 +316,9 @@ export function QaInspector({
             return <li key={cut.cut_index} className={`cut-row ${cut.risky ? 'cut-risky' : ''} ${focused ? 'cut-focused' : ''}`}>
               <div className="cut-meta">
                 <div>
-                  <strong>Cut #{cut.cut_index + 1}</strong>
-                  <span className="cut-transition">{cut.outgoing_kind} → {cut.incoming_kind}</span>
-                  {cut.risky && <span className="risky-badge">RISKY CUT</span>}
+                  <strong>Склейка #{cut.cut_index + 1}</strong>
+                  <span className="cut-transition">{cut.outgoing_kind === 'match' ? 'озвучка' : 'пропуск'} → {cut.incoming_kind === 'match' ? 'озвучка' : 'пропуск'}</span>
+                  {cut.risky && <span className="risky-badge">РИСК</span>}
                 </div>
                 <button
                   type="button"
@@ -324,23 +327,23 @@ export function QaInspector({
                     id: `cut-${cut.cut_index}`,
                     stage: 'edl',
                     code: cut.risky ? 'RISKY_CUT' : 'CUT_BOUNDARY',
-                    message: cut.risk_reason ?? `Cut #${cut.cut_index + 1} (${cut.outgoing_kind} → ${cut.incoming_kind})`,
+                    message: cut.risk_reason ?? `Склейка #${cut.cut_index + 1} (${cut.outgoing_kind === 'match' ? 'озвучка' : 'пропуск'} → ${cut.incoming_kind === 'match' ? 'озвучка' : 'пропуск'})`,
                     timestamp_ms: committedMs,
                     cut_index: cut.cut_index,
                     pre_rms_50ms: cut.pre_rms_50ms,
                     post_rms_50ms: cut.post_rms_50ms,
                   })}
                 >
-                  {formatTimecodeMs(committedMs)} · Seek -2s
+                  {formatTimecodeMs(committedMs)} · Перейти -2 с
                 </button>
               </div>
-              {delta !== 0 && <p className="cut-reason">After rebuild {formatTimecodeMs(committedMs + delta)}</p>}
+              {delta !== 0 && <p className="cut-reason">После пересборки: {formatTimecodeMs(committedMs + delta)}</p>}
               {cut.risk_reason && <p className="cut-reason">{cut.risk_reason}</p>}
               <div className="cut-slider-row">
-                <span className="bound-label">{cut.min_nudge_ms}ms</span>
+                <span className="bound-label">{cut.min_nudge_ms} мс</span>
                 <input
                   type="range"
-                  aria-label={`Nudge Cut #${cut.cut_index + 1} boundary`}
+                  aria-label={`Сдвиг границы склейки #${cut.cut_index + 1}`}
                   min={cut.min_nudge_ms}
                   max={cut.max_nudge_ms}
                   step={10}
@@ -348,8 +351,8 @@ export function QaInspector({
                   disabled={busyRebuilding || (cut.min_nudge_ms === 0 && cut.max_nudge_ms === 0)}
                   onChange={(event) => setCutNudge(cut.cut_index, cut.min_nudge_ms, cut.max_nudge_ms, event.currentTarget.valueAsNumber)}
                 />
-                <span className="bound-label">+{cut.max_nudge_ms}ms</span>
-                <code className={delta !== 0 ? 'edited-val' : ''}>{delta > 0 ? `+${delta}` : delta} ms</code>
+                <span className="bound-label">+{cut.max_nudge_ms} мс</span>
+                <code className={delta !== 0 ? 'edited-val' : ''}>{delta > 0 ? `+${delta}` : delta} мс</code>
               </div>
               <div className="step-pills">
                 {[-100, -50, 0, 50, 100].map((step) => (
@@ -359,30 +362,30 @@ export function QaInspector({
                     disabled={busyRebuilding}
                     onClick={() => setCutNudge(cut.cut_index, cut.min_nudge_ms, cut.max_nudge_ms, step === 0 ? 0 : delta + step)}
                   >
-                    {step === 0 ? '0ms' : `${step > 0 ? '+' : ''}${step}ms`}
+                    {step === 0 ? '0 мс' : `${step > 0 ? '+' : ''}${step} мс`}
                   </button>
                 ))}
               </div>
             </li>
           })}
-        </ul> : <p className="dialog-empty">No editable cut boundaries found in edl.json.</p>}
+        </ul> : <p className="dialog-empty">В edl.json не найдено редактируемых границ склеек.</p>}
       </section>
 
       <div className="edl-apply-footer">
         <div className="edl-summary">
           {hasEdits
-            ? `${activeNudgeEntries.length} cut ${activeNudgeEntries.length === 1 ? 'nudge' : 'nudges'} · ${offsetDelta >= 0 ? '+' : ''}${offsetDelta}ms offset`
-            : 'Adjust cut boundaries or global offset to rebuild audio'}
+            ? `${activeNudgeEntries.length} ${pluralRu(activeNudgeEntries.length, 'сдвиг склейки', 'сдвига склеек', 'сдвигов склеек')} · сдвиг ${offsetDelta >= 0 ? '+' : ''}${offsetDelta} мс`
+            : 'Подстройте границы склеек или общий сдвиг для пересборки аудио'}
         </div>
         <div className="edl-actions">
           {hasEdits && (
             <button type="button" className="secondary-button" disabled={busyRebuilding} onClick={() => { setOffsetDelta(0); setNudges({}) }}>
-              <RotateCcw size={14} /> Reset
+              <RotateCcw size={14} /> Сбросить
             </button>
           )}
           <button type="button" className="primary-button" disabled={!hasEdits || busyRebuilding} onClick={() => void handleRebuild()}>
             {busyRebuilding ? <LoaderCircle size={15} className="animate-spin" /> : <Sparkles size={15} />}
-            {busyRebuilding ? 'Rebuilding…' : 'Apply & Rebuild Audio'}
+            {busyRebuilding ? 'Пересборка…' : 'Применить и пересобрать аудио'}
           </button>
         </div>
       </div>
@@ -392,7 +395,7 @@ export function QaInspector({
       <div className="visual-lightbox-inner" onClick={(event) => event.stopPropagation()}>
         <header>
           <strong>{expandedVisual.title}</strong>
-          <button type="button" className="icon-button" aria-label="Close preview" onClick={() => setExpandedVisual(null)}><X size={18} /></button>
+          <button type="button" className="icon-button" aria-label="Закрыть предпросмотр" onClick={() => setExpandedVisual(null)}><X size={18} /></button>
         </header>
         <img src={expandedVisual.src} alt={expandedVisual.title} />
       </div>

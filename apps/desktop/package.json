@@ -7,6 +7,7 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
+    "release:win": "node ../../scripts/bootstrap-and-build.mjs --bundle",
     "tauri": "tauri"
   },
   "dependencies": {

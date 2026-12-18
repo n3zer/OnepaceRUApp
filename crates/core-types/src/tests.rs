@@ -118,6 +118,7 @@ fn edl_segment_defaults_clamps_tempo_and_preserves_overrides() {
     main.dst_end_ms = 1500;
     let mut edl = Edl {
         segments: vec![main, clamped],
+        ..Default::default()
     };
     assert_eq!(edl.duration_ms(), 1500);
     assert!(edl.first_invalid_segment().is_none());
@@ -197,6 +198,7 @@ fn app_settings_defaults_and_normalizes_legacy_json() {
     .normalized();
     assert_eq!(legacy.jobs_dir, "jobs");
     assert_eq!(legacy.cache_dir, "cache");
+    assert_eq!(legacy.output_dir, "output");
     assert_eq!(legacy.models_dir, "models");
     assert!(legacy.auto_clean_cache_on_approve);
     assert_eq!(legacy.libmpv_path.as_deref(), Some("C:\\tools\\libmpv-2.dll"));
@@ -211,4 +213,27 @@ fn app_settings_defaults_and_normalizes_legacy_json() {
     let json = serde_json::to_value(AppSettings::default()).unwrap();
     let round_trip: AppSettings = serde_json::from_value(json).unwrap();
     assert_eq!(round_trip, AppSettings::default());
+}
+
+#[test]
+fn jp_volume_envelope_normalizes_and_interpolates_with_edge_clamping() {
+    assert_eq!(evaluate_envelope_gain(&[], 500.0), 1.0);
+    let points = normalize_jp_volume_envelope(&[
+        EnvelopePoint { time_ms: 2_000, gain: 0.0 },
+        EnvelopePoint { time_ms: 1_000, gain: 1.5 },
+        EnvelopePoint { time_ms: 1_000, gain: 0.8 },
+        EnvelopePoint { time_ms: 3_000, gain: -0.2 },
+    ]);
+    assert_eq!(
+        points,
+        vec![
+            EnvelopePoint { time_ms: 1_000, gain: 0.8 },
+            EnvelopePoint { time_ms: 2_000, gain: 0.0 },
+            EnvelopePoint { time_ms: 3_000, gain: 0.0 },
+        ]
+    );
+    assert!((evaluate_envelope_gain(&points, 250.0) - 0.8).abs() < 1e-6);
+    assert!((evaluate_envelope_gain(&points, 1_500.0) - 0.4).abs() < 1e-6);
+    assert!((evaluate_envelope_gain(&points, 2_000.0) - 0.0).abs() < 1e-6);
+    assert!((evaluate_envelope_gain(&points, 5_000.0) - 0.0).abs() < 1e-6);
 }

@@ -18,10 +18,10 @@ use crate::{
     signal::SAMPLE_RATE,
 };
 
-const BASE_MODEL: &str = "ggml-base-q5_1.bin";
-const SMALL_MODEL: &str = "ggml-small-q5_1.bin";
-const BASE_MODEL_BYTES: u64 = 59_707_625;
-const SMALL_MODEL_BYTES: u64 = 190_085_487;
+pub const BASE_MODEL: &str = "ggml-base-q5_1.bin";
+pub const SMALL_MODEL: &str = "ggml-small-q5_1.bin";
+pub const BASE_MODEL_BYTES: u64 = 59_707_625;
+pub const SMALL_MODEL_BYTES: u64 = 190_085_487;
 const CHUNK_MS: u64 = 24_000;
 const SAMPLES_PER_MS: usize = SAMPLE_RATE / 1000;
 
@@ -87,7 +87,10 @@ pub async fn transcribe_edl_range(
     for (segment, phrases) in edl.segments.iter().zip(phrases) {
         split_match(segment, phrases, start_ms, end_ms, &mut segments);
     }
-    Ok(Edl { segments })
+    Ok(Edl {
+        segments,
+        jp_volume_envelope: edl.jp_volume_envelope.clone(),
+    })
 }
 
 async fn run(
@@ -200,7 +203,24 @@ async fn run(
     Ok(result)
 }
 
+pub fn has_cached_model(dir: &Path) -> bool {
+    [(BASE_MODEL, BASE_MODEL_BYTES), (SMALL_MODEL, SMALL_MODEL_BYTES)]
+        .into_iter()
+        .any(|(filename, size)| {
+            dir.join(filename)
+                .metadata()
+                .is_ok_and(|metadata| metadata.is_file() && metadata.len() == size)
+        })
+}
+
 async fn cached_model(dir: &Path) -> Result<PathBuf> {
+    ensure_model_with_progress(dir, |_, _| {}).await
+}
+
+pub async fn ensure_model_with_progress(
+    dir: &Path,
+    mut on_progress: impl FnMut(u64, u64) + Send,
+) -> Result<PathBuf> {
     static DOWNLOAD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _download = DOWNLOAD.lock().await;
     for (filename, size) in [
@@ -224,6 +244,7 @@ async fn cached_model(dir: &Path) -> Result<PathBuf> {
         "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/{BASE_MODEL}"
     );
     let download = async {
+        on_progress(0, BASE_MODEL_BYTES);
         let mut response = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(600))
@@ -232,8 +253,11 @@ async fn cached_model(dir: &Path) -> Result<PathBuf> {
             .send()
             .await?
             .error_for_status()?;
+        let mut received = 0_u64;
         while let Some(chunk) = response.chunk().await? {
             file.write_all(&chunk).await?;
+            received = received.saturating_add(chunk.len() as u64);
+            on_progress(received.min(BASE_MODEL_BYTES), BASE_MODEL_BYTES);
         }
         file.sync_all().await?;
         ensure!(

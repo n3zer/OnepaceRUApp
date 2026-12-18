@@ -16,9 +16,10 @@ use cache::{Cache, FileVersion, Tool};
 
 pub use cache::tool_path;
 pub use pcm::{
-    EbuTrack, Pcm, StereoPcm, clear_episode_caches, decoded_pcm, decoded_stereo_pcm, ebu_track,
+    EbuTrack, Pcm, StereoPcm, clear_analysis_caches, clear_episode_caches, decoded_pcm, decoded_stereo_pcm, ebu_track,
     peak_buckets, waveform_pcm,
 };
+pub(crate) use pcm::bytes_to_f32_sanitized;
 
 #[derive(Debug)]
 pub(super) struct Attachment {
@@ -186,6 +187,26 @@ pub async fn stream_metadata(
             "-of", "json", "-i"]).arg(&key.0.path);
         Ok(serde_json::from_slice(&run(command, options).await?.stdout)?)
     }).await
+}
+
+/// Undo the previous mux's timestamp shift before combining its video with
+/// source audio. The first source audio track is stream-copied in both files.
+pub(super) async fn copied_audio_shift_seconds(
+    reference: &Path,
+    existing_export: &Path,
+    options: &CalibrationOptions,
+) -> Result<f64, CalibrationError> {
+    let (source, export) = tokio::try_join!(
+        stream_metadata(reference, options),
+        stream_metadata(existing_export, options),
+    )?;
+    let audio_start = |media: &StreamMetadata| {
+        media.streams.iter()
+            .find(|stream| stream.codec_type == "audio")
+            .and_then(|stream| seconds(stream.start_time.as_deref()))
+    };
+    Ok(audio_start(&source).zip(audio_start(&export))
+        .map_or(0.0, |(source, export)| source - export))
 }
 
 pub fn tool_command(program: &Path) -> Command {

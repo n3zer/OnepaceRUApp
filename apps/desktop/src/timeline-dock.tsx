@@ -1,28 +1,39 @@
+import { createPortal } from 'react-dom'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
-import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject } from 'react'
 import { CheckCheck, Headphones, Redo2, RotateCcw, Save, Scissors, Undo2, X, ZoomIn, ZoomOut } from 'lucide-react'
 import {
   api,
+  audioLevelingHelp,
+  audioLevelingOptions,
+  audioLevelingTitle,
+  type AudioLeveling,
   onTimelineTranscriptionProgress,
   type DonorAudio,
   type EdlSegment,
+  type EnvelopePoint,
   type PlayerTimelineData,
   type PreviewSliceView,
-  type QaView,
   type SubtitleEvent,
   type TimelineMarker,
 } from './api'
 import {
   DEFAULT_DUCKING_DB,
-  type EditHistory,
+  type TimelineHistory,
   autoCrossfade,
   crossfades,
   donorLabel,
   dstDuration,
-  emptyHistory,
-  pushHistory,
-  redoHistory,
+  emptyTimelineHistory,
+  evaluateEnvelopeGain,
+  insertEnvelopePoint,
+  moveEnvelopePoint,
+  nearbyEnvelopeSignature,
+  normalizeEnvelope,
+  pushTimelineHistory,
+  redoTimelineHistory,
+  removeEnvelopePoint,
   splitClipAtTime,
   trackOf,
   type RuTrack,
@@ -43,15 +54,17 @@ import {
   speedOf,
   toItems,
   toSegments,
-  undoHistory,
+  undoTimelineHistory,
 } from './timeline-model'
 import './timeline.css'
 
-const GUTTER = 84
+const GUTTER = 104
 const RULER_H = 22
 const MIN_LANE_H = 28
 const MAX_LANE_H = 110
 const DEFAULT_LANE_H = 72
+const ENV_H = 56
+const ENV_PAD_Y = 7
 const QA_H = 28
 const MIN_PPM = 0.004
 const MAX_PPM = 1
@@ -86,7 +99,6 @@ interface TimelineProgress {
   operation: 'load' | 'preview' | 'export'
   percent: number
   label: string
-  provider: string
 }
 
 type MultiresolutionWaveform = PlayerTimelineData['waveform'] & {
@@ -102,19 +114,22 @@ export interface TimelineDockProps {
   positionMs: number
   paused: boolean
   rebuilding: boolean
+  saveLocked: boolean
   selectedMarkerId: string | null
   reloadToken: number
+  exitRequest: MutableRefObject<((close: () => void) => void) | null>
   onClose: () => void
   onSeek: (ms: number) => void
   onMarkerSeek: (marker: TimelineMarker) => void
-  onPreview: (key: string, render: () => Promise<PreviewSliceView>, isCurrent: () => boolean, seek: boolean) => Promise<void>
+  onPreview: (key: string, render: () => Promise<PreviewSliceView>, isCurrent: () => boolean, seek: boolean, leveling: AudioLeveling) => Promise<void>
+  onLevelingChange?: (current: AudioLeveling, saved: AudioLeveling) => void
   onLiveCuts: (cuts: LiveCut[] | null) => void
   auditionActive: boolean
   loopAudition: boolean
   onToggleLoop: () => void
   onStopAudition: () => void
   onBackToFinal: () => void
-  onRebuilt: (view: QaView) => void
+  onSaved: (rebuilding: boolean, reviewedRisks: number[]) => void
   onError: (message: string) => void
 }
 
@@ -229,10 +244,9 @@ function waveformLevel(waveform: MultiresolutionWaveform, language: 'jp' | 'ru',
     : [waveform[language], waveform.bucket_ms] as const
 }
 
-function TimelineProgressBar({ label, percent, provider, elapsed }: {
+function TimelineProgressBar({ label, percent, elapsed }: {
   label: string
   percent: number
-  provider?: string
   elapsed: number
 }) {
   const value = Math.round(clamp(percent, 0, 100))
@@ -241,7 +255,7 @@ function TimelineProgressBar({ label, percent, provider, elapsed }: {
       <span>{label}</span>
       <progress max={100} value={value} />
     </label>
-    <span>{value}% · {formatClock(Math.max(0, elapsed), false)}{provider ? ` · ${provider}` : ''}</span>
+    <span>{value}% · {formatClock(Math.max(0, elapsed), false)}</span>
   </div>
 }
 
@@ -286,14 +300,18 @@ function overlappingSubtitle(subtitles: SubtitleEvent[], start: number, end: num
 export function TimelineDock(props: TimelineDockProps) {
   const {
     jobId, open, mode, positionMs, paused, rebuilding, selectedMarkerId, reloadToken,
-    onClose, onSeek, onMarkerSeek, onPreview, onLiveCuts, onBackToFinal, onRebuilt, onError,
+    onClose, onSeek, onMarkerSeek, onPreview, onLiveCuts, onBackToFinal, onSaved, onError,
   } = props
 
   const scrollRef = useRef<HTMLDivElement>(null)
+  const envelopeSvg = useRef<SVGSVGElement>(null)
   const jpCanvas = useRef<HTMLCanvasElement>(null)
   const ruCanvas = useRef<HTMLCanvasElement>(null)
+  const exitDialog = useRef<HTMLDialogElement>(null)
   const itemsRef = useRef<Item[]>([])
   const originalSegments = useRef<EdlSegment[]>([])
+  const envelopeRef = useRef<EnvelopePoint[]>([])
+  const originalEnvelopeRef = useRef<EnvelopePoint[]>([])
   const anchorRef = useRef<{ ms: number; cursorX: number } | null>(null)
   const ppmRef = useRef(DEFAULT_PPM)
   const dragRef = useRef<{
@@ -323,22 +341,37 @@ export function TimelineDock(props: TimelineDockProps) {
   const isOpen = useRef(open)
   isOpen.current = open
   const lastCenter = useRef(0)
-  const historyRef = useRef<EditHistory>(emptyHistory())
+  const historyRef = useRef<TimelineHistory>(emptyTimelineHistory())
   const sliderOriginRef = useRef<EdlSegment[] | null>(null)
   const captionOriginRef = useRef<{ uid: number; segments: EdlSegment[] } | null>(null)
+  const envDragRef = useRef<{
+    index: number
+    pointerId: number
+    origin: EnvelopePoint[]
+    moved: boolean
+    offsetX: number
+    offsetY: number
+  } | null>(null)
+  const savePending = useRef(false)
 
   const [draggingClip, setDraggingClip] = useState(false)
+  const [draggingEnv, setDraggingEnv] = useState(false)
   const [dragBadge, setDragBadge] = useState<{ text: string; warn: boolean; x: number; y: number } | null>(null)
   const [laneHeight, setLaneHeight] = useState(DEFAULT_LANE_H)
   const [data, setData] = useState<PlayerTimelineData | null>(null)
   const [liveCuts, setLiveCuts] = useState<LiveCut[]>([])
   const [auditing, setAuditing] = useState(false)
   const [items, setItems] = useState<Item[]>([])
+  const [envelope, setEnvelope] = useState<EnvelopePoint[]>([])
   const [historyCounts, setHistoryCounts] = useState({ undo: 0, redo: 0 })
   const [originalJson, setOriginalJson] = useState('[]')
+  const [originalEnvelopeJson, setOriginalEnvelopeJson] = useState('[]')
   const [loading, setLoading] = useState(false)
   const [selected, setSelected] = useState<number | null>(null)
+  const [selectedEnvIdx, setSelectedEnvIdx] = useState<number | null>(null)
   const [editing, setEditing] = useState<{ uid: number; value: string } | null>(null)
+  const [closeAfter, setCloseAfter] = useState<(() => void) | null>(null)
+  const [closeError, setCloseError] = useState('')
   const [pxPerMs, setPxPerMs] = useState(DEFAULT_PPM)
   const [scrollLeft, setScrollLeft] = useState(0)
   const [viewport, setViewport] = useState({ width: 800, height: 220 })
@@ -354,6 +387,48 @@ export function TimelineDock(props: TimelineDockProps) {
   const activeJob = useRef(jobId)
   activeJob.current = jobId
   const transcribing = transcriptionProgress !== null
+  const [reviewed, setReviewed] = useState<number[]>([])
+  const [leveling, setLeveling] = useState<AudioLeveling>('off')
+  const metadata = useRef({ reviewedRisks: [] as number[], leveling: 'off' as AudioLeveling })
+  const [savedMetadata, setSavedMetadata] = useState(metadata.current)
+  const [menu, setMenu] = useState<{ x: number; y: number; time: number; uid?: number; risk?: number } | null>(null)
+  const menuRef = useRef<HTMLDivElement>(null)
+  const reviewedTimes = useMemo(() => new Set(reviewed), [reviewed])
+  const setMetadata = useCallback((reviewedRisks: number[], mode: AudioLeveling) => {
+    metadata.current = { reviewedRisks, leveling: mode }
+    setReviewed(reviewedRisks)
+    setLeveling(mode)
+  }, [])
+  useEffect(() => {
+    props.onLevelingChange?.(leveling, savedMetadata.leveling)
+  }, [leveling, savedMetadata.leveling, props.onLevelingChange])
+
+  useLayoutEffect(() => {
+    const node = menuRef.current
+    if (!menu || !node) return
+    node.style.left = `${Math.max(4, Math.min(menu.x, window.innerWidth - node.offsetWidth - 4))}px`
+    node.style.top = `${Math.max(4, Math.min(menu.y, window.innerHeight - node.offsetHeight - 4))}px`
+    node.querySelector<HTMLButtonElement>('button:enabled')?.focus({ preventScroll: true })
+    const outside = (event: PointerEvent) => { if (!node.contains(event.target as Node)) setMenu(null) }
+    const escape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.stopPropagation()
+        setMenu(null)
+      }
+    }
+    const close = () => setMenu(null)
+    window.addEventListener('pointerdown', outside, true)
+    window.addEventListener('keydown', escape, true)
+    window.addEventListener('scroll', close, true)
+    window.addEventListener('resize', close)
+    return () => {
+      window.removeEventListener('pointerdown', outside, true)
+      window.removeEventListener('keydown', escape, true)
+      window.removeEventListener('scroll', close, true)
+      window.removeEventListener('resize', close)
+    }
+  }, [menu])
+  useEffect(() => { setMenu(null) }, [pxPerMs, open, jobId, rebuilding])
 
   useEffect(() => {
     if (!isTauri()) return
@@ -379,10 +454,13 @@ export function TimelineDock(props: TimelineDockProps) {
 
   ppmRef.current = pxPerMs
   const durationMs = data?.duration_ms ?? 0
+  const envelopeJson = useMemo(() => JSON.stringify(envelope), [envelope])
   const dirty = useMemo(() => {
     const drag = dragRef.current
-    return draggingClip && drag ? drag.wasDirty || items !== drag.origin : JSON.stringify(toSegments(items)) !== originalJson
-  }, [draggingClip, items, originalJson])
+    const clipDirty = draggingClip && drag ? drag.wasDirty || items !== drag.origin : JSON.stringify(toSegments(items)) !== originalJson
+    return clipDirty || draggingEnv || envelopeJson !== originalEnvelopeJson
+      || leveling !== savedMetadata.leveling || JSON.stringify(reviewed) !== JSON.stringify(savedMetadata.reviewedRisks)
+  }, [draggingClip, draggingEnv, items, originalJson, envelopeJson, originalEnvelopeJson, leveling, reviewed, savedMetadata])
   const changedAudio = useMemo(() => {
     if (!dirty || draggingClip) return []
     const previous = new Map(originalSegments.current.map((seg) => [audioSignature([seg]), seg]))
@@ -397,13 +475,18 @@ export function TimelineDock(props: TimelineDockProps) {
     setItems(next)
   }, [])
 
-  const syncHistory = useCallback((next: EditHistory) => {
+  const setLiveEnvelope = useCallback((next: EnvelopePoint[]) => {
+    envelopeRef.current = next
+    setEnvelope(next)
+  }, [])
+
+  const syncHistory = useCallback((next: TimelineHistory) => {
     historyRef.current = next
     setHistoryCounts({ undo: next.past.length, redo: next.future.length })
   }, [])
 
-  const recordHistory = useCallback((previous: EdlSegment[]) => {
-    syncHistory(pushHistory(historyRef.current, previous))
+  const recordHistory = useCallback((previousSegments: EdlSegment[], previousEnvelope: EnvelopePoint[] = envelopeRef.current) => {
+    syncHistory(pushTimelineHistory(historyRef.current, { segments: previousSegments, envelope: previousEnvelope, ...metadata.current }))
   }, [syncHistory])
 
   useEffect(() => {
@@ -414,19 +497,26 @@ export function TimelineDock(props: TimelineDockProps) {
     api.getTimelineData(jobId)
       .then((loaded) => {
         if (cancelled) return
+        const normEnv = normalizeEnvelope(loaded.jp_volume_envelope ?? [], loaded.duration_ms)
         setData(loaded)
+        setMetadata(loaded.reviewed_risks ?? [], loaded.audio_leveling ?? 'off')
+        setSavedMetadata(metadata.current)
         originalSegments.current = loaded.segments
+        originalEnvelopeRef.current = normEnv
         setOriginalJson(JSON.stringify(loaded.segments))
-        syncHistory(emptyHistory())
+        setOriginalEnvelopeJson(JSON.stringify(normEnv))
+        syncHistory(emptyTimelineHistory())
         sliderOriginRef.current = null
         captionOriginRef.current = null
         setLive(toItems(loaded.segments))
+        setLiveEnvelope(normEnv)
         setSelected(null)
+        setSelectedEnvIdx(null)
       })
       .catch((cause) => { if (!cancelled) onError(String(cause)) })
       .finally(() => { if (!cancelled) setLoading(false) })
     return () => { cancelled = true }
-  }, [jobId, reloadToken, transcriptionReload, onError, setLive, syncHistory])
+  }, [jobId, reloadToken, transcriptionReload, onError, setLive, setLiveEnvelope, setMetadata, syncHistory])
 
   const inspectedCuts = useRef(new Map<string, LiveCut[]>())
   useEffect(() => {
@@ -578,7 +668,7 @@ export function TimelineDock(props: TimelineDockProps) {
   }, [open, paused, mode, positionMs, pxPerMs, visibleWidth])
 
   const runPreview = useCallback(async (centerMs: number, chosen: PreviewSource, seek = false) => {
-    if (!isOpen.current) return
+    if (!isOpen.current || envDragRef.current || savePending.current) return
     previewPending.current = { centerMs, source: chosen, seek, revision: ++previewRevision.current }
     if (previewBusy.current) return
     previewBusy.current = true
@@ -595,15 +685,23 @@ export function TimelineDock(props: TimelineDockProps) {
           : job.source === 'original'
             ? originalSegments.current
             : [{ kind: 'Gap', dst_start_ms: 0, dst_end_ms: Math.max(1, total), tempo_factor: 1, text: null, isolate_vocals: false, ducking_db: DEFAULT_DUCKING_DB }]
+        const activeEnvelope: EnvelopePoint[] = job.source === 'edited'
+          ? envelopeRef.current
+          : job.source === 'original'
+            ? originalEnvelopeRef.current
+            : []
         try {
           const end = segments.reduce((max, segment) => Math.max(max, segment.dst_end_ms), 0) || total
           const start = clamp(job.centerMs - 4_000, 0, Math.max(0, end - 8_000))
           const nearby = segments.filter((seg) => seg.dst_start_ms < start + 8_000 &&
             seg.dst_end_ms + (seg.l_cut_tail_ms ?? 0) > start)
           const layered = segments.some((seg) => seg.track || seg.fade_in_ms || seg.fade_out_ms || seg.l_cut_tail_ms)
-          const key = `${end}|${start}|${Boolean(layered)}|${audioSignature(nearby)}`
-          await onPreview(key, () => api.previewEdlEdit(jobId, job.centerMs, segments),
-            () => isOpen.current && job.revision === previewRevision.current, job.seek)
+          const envKey = nearbyEnvelopeSignature(activeEnvelope, start, start + 8_000)
+          const activeLeveling = job.source === 'edited' ? metadata.current.leveling
+            : job.source === 'original' ? savedMetadata.leveling : 'off'
+          const key = `${activeLeveling}|${end}|${start}|${Boolean(layered)}|${audioSignature(nearby)}|${envKey}`
+          await onPreview(key, () => api.previewEdlEdit(jobId, job.centerMs, segments, activeEnvelope, activeLeveling),
+            () => isOpen.current && job.revision === previewRevision.current, job.seek, activeLeveling)
         } catch (cause) {
           if (isOpen.current && job.revision === previewRevision.current) onError(String(cause))
         }
@@ -612,7 +710,7 @@ export function TimelineDock(props: TimelineDockProps) {
       previewBusy.current = false
       setPreviewing(false)
     }
-  }, [data?.duration_ms, jobId, onError, onPreview])
+  }, [data?.duration_ms, jobId, onError, onPreview, savedMetadata.leveling])
 
   const scheduleAudition = useCallback((centerMs: number, chosen: PreviewSource = 'edited') => {
     lastCenter.current = centerMs
@@ -643,16 +741,18 @@ export function TimelineDock(props: TimelineDockProps) {
   useEffect(() => {
     // Keep edited regions audible when the playhead returns to them. Windows overlap so
     // the next render can start while the current buffer still covers the playhead.
-    if (!open || paused || rebuilding || saving || draggingClip || source !== 'edited'
+    if (!open || paused || rebuilding || saving || draggingClip || draggingEnv || source !== 'edited'
         || mode !== 'final' || manualAudition.current || previewBusy.current || auditionTimer.current) return
     const center = Math.floor(positionMs / 4_000) * 4_000 + 3_000
     if (automaticWindow.current === center) return
-    const nearby = changedAudio.some((seg) =>
+    const envelopeChanged = envelopeJson !== originalEnvelopeJson
+    const nearby = leveling !== savedMetadata.leveling || changedAudio.some((seg) =>
       seg.dst_start_ms <= positionMs + 1_000 && seg.dst_end_ms + (seg.l_cut_tail_ms ?? 0) > positionMs)
+      || (envelopeChanged && nearbyEnvelopeSignature(envelopeRef.current, Math.max(0, center - 4_000), center + 4_000) !== nearbyEnvelopeSignature(originalEnvelopeRef.current, Math.max(0, center - 4_000), center + 4_000))
     if (!nearby) return
     automaticWindow.current = center
     void runPreview(center, 'edited')
-  }, [changedAudio, draggingClip, mode, open, paused, positionMs, rebuilding, runPreview, saving, source])
+  }, [changedAudio, draggingClip, draggingEnv, envelopeJson, originalEnvelopeJson, leveling, mode, open, paused, positionMs, rebuilding, runPreview, savedMetadata.leveling, saving, source])
 
   const selectedItem = items.find((item) => item.uid === selected) ?? null
 
@@ -668,7 +768,7 @@ export function TimelineDock(props: TimelineDockProps) {
   const findSplittableIndex = useCallback((list: Item[], selUid: number | null, playhead: number) => {
     const ms = Math.round(playhead)
     const fits = (seg: EdlSegment) =>
-      seg.kind === 'Match' && ms - seg.dst_start_ms >= MIN_CLIP_MS && seg.dst_end_ms - ms >= MIN_CLIP_MS
+      ms - seg.dst_start_ms >= MIN_CLIP_MS && seg.dst_end_ms - ms >= MIN_CLIP_MS
     if (selUid !== null) {
       const idx = list.findIndex((item) => item.uid === selUid)
       if (idx >= 0 && fits(list[idx].seg)) return idx
@@ -697,12 +797,14 @@ export function TimelineDock(props: TimelineDockProps) {
   const handleUndo = useCallback(() => {
     if (rebuilding || saving || transcribing) return
     const previous = itemsRef.current
-    const current = toSegments(previous)
-    const res = undoHistory(historyRef.current, current)
+    const current = { segments: toSegments(previous), envelope: envelopeRef.current, ...metadata.current }
+    const res = undoTimelineHistory(historyRef.current, current)
     if (!res) return
     syncHistory(res.history)
-    const nextItems = toItems(res.segments)
+    const nextItems = toItems(res.snapshot.segments)
     setLive(nextItems)
+    setLiveEnvelope(res.snapshot.envelope)
+    setMetadata(res.snapshot.reviewedRisks ?? [], res.snapshot.leveling ?? 'off')
     setSelected((prevUid) => {
       const prevSeg = previous.find((item) => item.uid === prevUid)?.seg
       const hit = prevSeg
@@ -710,30 +812,42 @@ export function TimelineDock(props: TimelineDockProps) {
         : null
       return hit?.uid ?? null
     })
+    setSelectedEnvIdx((idx) => (idx !== null && idx < res.snapshot.envelope.length ? idx : null))
     setEditing(null)
-    setSource('edited')
-    scheduleAudition(mode === 'other' ? lastCenter.current : Math.round(positionMs))
-  }, [mode, positionMs, rebuilding, saving, scheduleAudition, setLive, syncHistory, transcribing])
+    if (audioSignature(current.segments) !== audioSignature(res.snapshot.segments)
+      || current.leveling !== res.snapshot.leveling
+      || JSON.stringify(current.envelope) !== JSON.stringify(res.snapshot.envelope)) {
+      setSource('edited')
+      scheduleAudition(mode === 'other' ? lastCenter.current : Math.round(positionMs))
+    }
+  }, [mode, positionMs, rebuilding, saving, scheduleAudition, setLive, setLiveEnvelope, setMetadata, syncHistory, transcribing])
 
   const handleRedo = useCallback(() => {
     if (rebuilding || saving || transcribing) return
     const previous = itemsRef.current
-    const current = toSegments(previous)
-    const res = redoHistory(historyRef.current, current)
+    const current = { segments: toSegments(previous), envelope: envelopeRef.current, ...metadata.current }
+    const res = redoTimelineHistory(historyRef.current, current)
     if (!res) return
     syncHistory(res.history)
-    const nextItems = toItems(res.segments)
+    const nextItems = toItems(res.snapshot.segments)
     setLive(nextItems)
+    setLiveEnvelope(res.snapshot.envelope)
+    setMetadata(res.snapshot.reviewedRisks ?? [], res.snapshot.leveling ?? 'off')
     setSelected((prevUid) => {
       const prevSeg = previous.find((item) => item.uid === prevUid)?.seg
       return prevSeg ? nextItems.find(({ seg }) =>
         seg.dst_start_ms <= prevSeg.dst_start_ms && prevSeg.dst_start_ms < seg.dst_end_ms
         && trackOf(seg) === trackOf(prevSeg))?.uid ?? null : null
     })
+    setSelectedEnvIdx((idx) => (idx !== null && idx < res.snapshot.envelope.length ? idx : null))
     setEditing(null)
-    setSource('edited')
-    scheduleAudition(mode === 'other' ? lastCenter.current : Math.round(positionMs))
-  }, [mode, positionMs, rebuilding, saving, scheduleAudition, setLive, syncHistory, transcribing])
+    if (audioSignature(current.segments) !== audioSignature(res.snapshot.segments)
+      || current.leveling !== res.snapshot.leveling
+      || JSON.stringify(current.envelope) !== JSON.stringify(res.snapshot.envelope)) {
+      setSource('edited')
+      scheduleAudition(mode === 'other' ? lastCenter.current : Math.round(positionMs))
+    }
+  }, [mode, positionMs, rebuilding, saving, scheduleAudition, setLive, setLiveEnvelope, setMetadata, syncHistory, transcribing])
 
   const centerOf = (seg: EdlSegment) => Math.round((seg.dst_start_ms + seg.dst_end_ms) / 2)
 
@@ -747,9 +861,9 @@ export function TimelineDock(props: TimelineDockProps) {
     if (!seg || seg.kind !== 'Match' || (dragMode !== 'start' && dragMode !== 'end')) return null
     if (stretch) {
       const speed = speedOf(seg)
-      return { text: `Stretch ${speed.toFixed(2)}x`, warn: speed > WARN_SPEED }
+      return { text: `Темп ${speed.toFixed(2)}x`, warn: speed > WARN_SPEED }
     }
-    return { text: dstDuration(seg) > initialLength ? 'Extend' : 'Trim', warn: false }
+    return { text: dstDuration(seg) > initialLength ? 'Удлинение' : 'Обрезка', warn: false }
   }
 
   const beginDrag = (event: React.PointerEvent, uid: number, dragMode: DragMode) => {
@@ -766,6 +880,7 @@ export function TimelineDock(props: TimelineDockProps) {
       stretch, initialLength, wasDirty: dirty,
     }
     setSelected(uid)
+    setSelectedEnvIdx(null)
     setDraggingClip(true)
     const badge = badgeForDrag(segment, dragMode, stretch, initialLength)
     setDragBadge(badge ? { ...badge, x: event.clientX, y: event.clientY } : null)
@@ -841,10 +956,36 @@ export function TimelineDock(props: TimelineDockProps) {
   }, [draggingClip])
 
   const moveDrag = ({ clientX, clientY, pointerId, ctrlKey, metaKey }: React.PointerEvent) => {
+    const envDrag = envDragRef.current
+    if (envDrag && envDrag.pointerId === pointerId) {
+      const point = envelopePointAt(clientX - envDrag.offsetX, clientY - envDrag.offsetY)
+      if (!point) return
+      envDrag.moved = true
+      const next = moveEnvelopePoint(envelopeRef.current, envDrag.index, point.time_ms, point.gain, durationMs)
+      setLiveEnvelope(next)
+      const pt = next[envDrag.index]
+      if (pt) {
+        setDragBadge({ text: `${formatClock(pt.time_ms, true)} · ${Math.round(pt.gain * 100)}%`, warn: pt.gain === 0, x: clientX, y: clientY })
+      }
+      return
+    }
     if (dragRef.current?.pointerId === pointerId) queueDrag({ clientX, clientY, pointerId, ctrlKey, metaKey })
   }
 
   const endDrag = (event: React.PointerEvent) => {
+    const envDrag = envDragRef.current
+    if (envDrag && envDrag.pointerId === event.pointerId) {
+      envDragRef.current = null
+      setDraggingEnv(false)
+      setDragBadge(null)
+      if (envDrag.moved && JSON.stringify(envelopeRef.current) !== JSON.stringify(envDrag.origin)) {
+        recordHistory(toSegments(itemsRef.current), envDrag.origin)
+        setSource('edited')
+        const pt = envelopeRef.current[envDrag.index]
+        scheduleAudition(pt ? pt.time_ms : lastCenter.current)
+      }
+      return
+    }
     const drag = dragRef.current
     if (drag?.pointerId !== event.pointerId) return
     if (event.type === 'pointercancel' || event.type === 'lostpointercapture') flushDrag()
@@ -888,13 +1029,31 @@ export function TimelineDock(props: TimelineDockProps) {
     onMarkerSeek(marker)
   }, [onMarkerSeek])
 
-  const seekFromPointer = (event: React.MouseEvent) => {
+  const pointerTime = (clientX: number) => {
     const node = scrollRef.current
-    if (!node) return
-    const x = event.clientX - node.getBoundingClientRect().left + node.scrollLeft - GUTTER
-    if (x < 0) return
-    onSeek(Math.max(0, Math.round(x / pxPerMs)))
+    if (!node) return 0
+    const x = clientX - node.getBoundingClientRect().left - node.clientLeft + node.scrollLeft - GUTTER
+    return clamp(Math.round(x / ppmRef.current), 0, durationMs)
   }
+
+  const openContextMenu = (event: React.MouseEvent, uid?: number, risk?: number) => {
+    event.preventDefault()
+    if (saving || rebuilding || transcribing || loading) return
+    setMenu({ x: event.clientX, y: event.clientY, time: pointerTime(event.clientX), uid, risk })
+  }
+
+  const menuItems = itemsRef.current
+  const menuIndex = menu ? menuItems.findIndex(({ uid, seg }) => menu.uid === undefined
+    ? menu.time >= seg.dst_start_ms && menu.time < seg.dst_end_ms
+    : uid === menu.uid) : -1
+  const menuItem = menuItems[menuIndex]
+  const menuSplit = menu && menuIndex >= 0 ? splitClipAtTime(toSegments(menuItems), menuIndex, menu.time) : null
+  const menuRisk = menu?.risk ?? (menuItem && menu ? markers?.filter((marker) =>
+    RISKY_CODES.has(marker.code) && marker.timestamp_ms >= menuItem.seg.dst_start_ms - 60 &&
+    marker.timestamp_ms <= menuItem.seg.dst_end_ms + 60)
+    .reduce<TimelineMarker | undefined>((best, marker) =>
+      !best || Math.abs(marker.timestamp_ms - menu.time) < Math.abs(best.timestamp_ms - menu.time) ? marker : best, undefined)
+    ?.timestamp_ms : undefined)
 
   const audition = (chosen: PreviewSource) => {
     clearTimeout(auditionTimer.current)
@@ -936,21 +1095,60 @@ export function TimelineDock(props: TimelineDockProps) {
   useEffect(() => setTranscriptionProgress(null), [jobId])
 
   const save = async (approve: boolean) => {
+    if (savePending.current || envDragRef.current || props.saveLocked) return false
+    savePending.current = true
+    commitText()
+    clearTimeout(auditionTimer.current)
+    auditionTimer.current = undefined
+    previewPending.current = null
+    previewRevision.current += 1
+    const saveStarted = performance.now()
     started.current.export = Date.now()
     setProgress((current) => ({ ...current, export: undefined }))
     props.onStopAudition()
     setSaving(true)
     try {
       const segments = toSegments(itemsRef.current)
-      const view = await api.applyEdlAndRebuild(jobId, segments, approve)
+      const env = envelopeRef.current
+      const saved = metadata.current
+      const queued = await api.applyEdlAndRebuild(jobId, segments, approve, env, saved.reviewedRisks, saved.leveling)
+      console.info('Таймлайн: правки сохранены', { jobId, elapsedMs: Math.round(performance.now() - saveStarted) })
+      if (activeJob.current !== jobId) return false
+      setSavedMetadata(saved)
+      originalSegments.current = segments
+      originalEnvelopeRef.current = env
       setOriginalJson(JSON.stringify(segments))
-      onRebuilt(view)
+      setOriginalEnvelopeJson(JSON.stringify(env))
+      onSaved(queued, saved.reviewedRisks)
+      return true
     } catch (cause) {
+      setCloseError(String(cause))
       onError(String(cause))
+      return false
     } finally {
+      savePending.current = false
       setSaving(false)
     }
   }
+
+  const requestExit = (close: () => void) => {
+    const draftTextChanged = editing && (itemsRef.current.find((item) => item.uid === editing.uid)?.seg.text ?? '') !== editing.value.trim()
+    if (!dirty && !draftTextChanged && !savePending.current) {
+      close()
+      return
+    }
+    setCloseError('')
+    setCloseAfter(() => close)
+  }
+  useLayoutEffect(() => {
+    props.exitRequest.current = requestExit
+    return () => { props.exitRequest.current = null }
+  })
+  useLayoutEffect(() => {
+    const dialog = exitDialog.current
+    if (closeAfter && !dialog?.open) dialog?.showModal()
+    if (!closeAfter && dialog?.open) dialog.close()
+  }, [closeAfter])
 
   const startResize = (event: React.PointerEvent) => {
     event.currentTarget.setPointerCapture(event.pointerId)
@@ -967,12 +1165,12 @@ export function TimelineDock(props: TimelineDockProps) {
   const ticks: number[] = []
   for (let t = Math.floor(startMs / tickStep) * tickStep; t <= endMs; t += tickStep) ticks.push(t)
 
-  const contentWidth = GUTTER + Math.max(durationMs, 1) * pxPerMs + 120
-  const playheadVisible = mode !== 'other'
+  const contentWidth = Math.max(viewport.width, GUTTER + Math.max(durationMs, 1) * pxPerMs + 120)
+  const playheadVisible = mode !== 'other' && positionMs * pxPerMs >= scrollLeft
   const left = (ms: number) => GUTTER + ms * pxPerMs
 
   const sortedMarkers = useMemo(() => [...(markers ?? [])].sort((a, b) => a.timestamp_ms - b.timestamp_ms), [markers])
-  const riskyMarkersList = useMemo(() => sortedMarkers.filter((marker) => RISKY_CODES.has(marker.code)), [sortedMarkers])
+  const riskyMarkersList = useMemo(() => sortedMarkers.filter((marker) => RISKY_CODES.has(marker.code) && !reviewedTimes.has(marker.timestamp_ms)), [sortedMarkers, reviewedTimes])
   const markerFrom = (ms: number) => lowerBound(sortedMarkers.length, (index) => sortedMarkers[index].timestamp_ms < ms)
   const visibleMarkers = sortedMarkers.slice(markerFrom(renderStart - 500), markerFrom(renderEnd + 1))
     .filter((marker) => FLAG_CODES.has(marker.code))
@@ -984,7 +1182,7 @@ export function TimelineDock(props: TimelineDockProps) {
   useEffect(() => {
     if (!open) return
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.isComposing || event.altKey || editing) return
+      if (envDragRef.current || event.defaultPrevented || event.isComposing || event.altKey || editing) return
       const target = event.target as HTMLElement | null
       if (target?.closest('input, textarea, select, [contenteditable]')) return
 
@@ -1031,24 +1229,39 @@ export function TimelineDock(props: TimelineDockProps) {
         return
       }
 
-      if ((event.key === 'Delete' || event.key === 'Backspace') && selected !== null && !rebuilding && !saving && !transcribing) {
-        const hit = itemsRef.current.find((item) => item.uid === selected)
-        if (hit?.seg.kind === 'Match') {
+      if ((event.key === 'Delete' || event.key === 'Backspace') && !rebuilding && !saving && !transcribing) {
+        if (selectedEnvIdx !== null) {
           event.preventDefault()
-          commit(convertToGap(itemsRef.current, hit.uid), centerOf(hit.seg))
+          const previousEnv = envelopeRef.current
+          const removed = previousEnv[selectedEnvIdx]
+          if (removed) {
+            recordHistory(toSegments(itemsRef.current), previousEnv)
+            setLiveEnvelope(removeEnvelopePoint(previousEnv, selectedEnvIdx))
+            setSelectedEnvIdx(null)
+            setSource('edited')
+            scheduleAudition(removed.time_ms)
+          }
+          return
+        }
+        if (selected !== null) {
+          const hit = itemsRef.current.find((item) => item.uid === selected)
+          if (hit?.seg.kind === 'Match') {
+            event.preventDefault()
+            commit(convertToGap(itemsRef.current, hit.uid), centerOf(hit.seg))
+          }
         }
       }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [open, editing, handleUndo, handleRedo, splitAtPlayhead, riskyMarkersList, selectedMarkerId, positionMs, onMarker, selected, rebuilding, saving, transcribing, commit])
+  }, [open, editing, handleUndo, handleRedo, splitAtPlayhead, riskyMarkersList, selectedMarkerId, positionMs, onMarker, selected, selectedEnvIdx, rebuilding, saving, transcribing, commit, recordHistory, setLiveEnvelope, scheduleAudition])
 
   const risk = (seg: EdlSegment) => {
     let amber = false
     for (let i = markerFrom(seg.dst_start_ms - 60); i < sortedMarkers.length; i += 1) {
       const marker = sortedMarkers[i]
       if (marker.timestamp_ms > seg.dst_end_ms + 60) break
-      if (RISKY_CODES.has(marker.code)) return 'risky'
+      if (RISKY_CODES.has(marker.code) && !reviewedTimes.has(marker.timestamp_ms)) return 'risky'
       if (marker.code === 'SUBTITLE_COLLISION') amber = true
     }
     return amber ? 'minor' : 'clean'
@@ -1058,29 +1271,115 @@ export function TimelineDock(props: TimelineDockProps) {
     const text = seg.text?.trim()
     if (text) return text
     return overlappingSubtitle(indexedSubtitles(seg.dst_start_ms, seg.dst_end_ms), seg.dst_start_ms, seg.dst_end_ms)?.text
-      ?? (seg.kind === 'Match' ? donorLabel(seg.donor_file) : 'Gap · JP fallback')
+      ?? (seg.kind === 'Match' ? donorLabel(seg.donor_file) : 'Пропуск · Оригинал JP')
   }
 
   const selectedSeg = selectedItem?.seg
   const selectedSpeed = selectedSeg ? speedOf(selectedSeg) : 1
+  const envIsMuted = envelope.length > 0 && envelope.every((point) => point.gain === 0)
+  const envY = (gain: number) => ENV_PAD_Y + (1 - clamp(gain, 0, 1)) * (ENV_H - ENV_PAD_Y * 2)
+  const envX = (timeMs: number) => timeMs * pxPerMs - scrollLeft
+  const plotEnd = Math.min(endMs, durationMs)
+  const envLowerBound = (ms: number) => lowerBound(envelope.length, (index) => envelope[index].time_ms < ms)
+  const firstVisible = envLowerBound(startMs)
+  const afterVisible = envLowerBound(Math.floor(plotEnd) + 1)
+  const envPolylineAttr = plotEnd < startMs ? '' : [
+    [0, envY(evaluateEnvelopeGain(envelope, startMs))],
+    ...envelope.slice(firstVisible, afterVisible).map((point) => [envX(point.time_ms), envY(point.gain)]),
+    [envX(plotEnd), envY(evaluateEnvelopeGain(envelope, plotEnd))],
+  ].map((point) => point.join(',')).join(' ')
+  const envAreaAttr = envPolylineAttr ? `0,${envY(0)} ${envPolylineAttr} ${envX(plotEnd)},${envY(0)}` : ''
+  const firstNode = envLowerBound(startMs - 8 / pxPerMs)
+  const envVisiblePoints = envelope.slice(firstNode, envLowerBound(endMs + 8 / pxPerMs))
+
+  const envelopePointAt = (clientX: number, clientY: number) => {
+    const node = scrollRef.current
+    const rect = envelopeSvg.current?.getBoundingClientRect()
+    if (!node || !rect?.height) return null
+    const time_ms = (clientX - node.getBoundingClientRect().left + node.scrollLeft - GUTTER) / ppmRef.current
+    const y = (clientY - rect.top) * ENV_H / rect.height
+    return { time_ms, gain: clamp(1 - (y - ENV_PAD_Y) / (ENV_H - ENV_PAD_Y * 2), 0, 1) }
+  }
+
+  const addEnvelopePointFromEvent = (event: React.MouseEvent<SVGElement>) => {
+    if (rebuilding || saving || loading || transcribing || mode === 'other' || event.altKey || !durationMs) return
+    const point = envelopePointAt(event.clientX, event.clientY)
+    if (!point || point.time_ms > durationMs) return
+    const { time_ms: timeMs, gain } = point
+    const previousEnv = envelopeRef.current
+    const { envelope: next, index } = insertEnvelopePoint(previousEnv, timeMs, gain, durationMs || undefined)
+    recordHistory(toSegments(itemsRef.current), previousEnv)
+    setLiveEnvelope(next)
+    setSelected(null)
+    setSelectedEnvIdx(index)
+    setSource('edited')
+    scheduleAudition(timeMs)
+  }
 
   return (
-    <section className="tl-dock" style={{ height: dockHeight, display: open ? undefined : 'none' }} aria-label="Timeline">
-      <div className="tl-resize" onPointerDown={startResize} title="Drag to resize" />
+    <section className="tl-dock" style={{ height: dockHeight, display: open ? undefined : 'none' }} aria-label="Таймлайн">
+      <dialog ref={exitDialog} className="dialog" aria-labelledby="timeline-exit-title"
+        style={{ inset: 'auto 0 78px', maxHeight: 'min(220px, 40vh)' }}
+        onKeyDown={(event) => event.stopPropagation()}
+        onCancel={(event) => { event.preventDefault(); if (!saving) setCloseAfter(null) }}>
+        <div className="dialog-heading"><h2 id="timeline-exit-title">Сохранить изменения таймлайна?</h2></div>
+        {saving ? (
+          <TimelineProgressBar label={progress.export?.label ?? 'Подготовка экспорта'}
+            percent={progress.export?.percent ?? 0}
+            elapsed={started.current.export ? clock - started.current.export : 0} />
+        ) : <p>Сохраните ваши правки перед закрытием редактора таймлайна.</p>}
+        {closeError && <p className="dialog-error" role="alert">{closeError}</p>}
+        <div className="dialog-footer">
+          <button type="button" className="secondary-button" autoFocus disabled={saving} onClick={() => setCloseAfter(null)}>Отмена</button>
+          <button type="button" className="secondary-button" disabled={saving} onClick={() => {
+            setLive(toItems(originalSegments.current))
+            setLiveEnvelope(originalEnvelopeRef.current)
+            syncHistory(emptyTimelineHistory())
+            setEditing(null)
+            setSelectedEnvIdx(null)
+            setCloseAfter(null)
+            closeAfter?.()
+          }}>Не сохранять</button>
+          <button type="button" className="primary-button" disabled={saving || rebuilding || transcribing} onClick={async () => {
+            if (await save(false)) {
+              setCloseAfter(null)
+              closeAfter?.()
+            }
+          }}>Сохранить и продолжить</button>
+        </div>
+      </dialog>
+      <div className="tl-resize" onPointerDown={startResize} title="Потяните для изменения высоты" />
       <header className="tl-header">
-        <strong>Timeline</strong>
-        {dirty && <span className="tl-dirty">Unsaved edits</span>}
-        <span className="tl-header-hint">Drag edge: Trim/Extend · Ctrl+Drag: Speed · C/Ctrl+B: Split · Ctrl+Z/Y: Undo/Redo</span>
+        <strong>Таймлайн</strong>
+        <span className="tl-dirty" style={{ visibility: dirty ? undefined : 'hidden' }}>Несохранённые правки</span>
+        <span className="tl-header-hint">Край: обрезка · Ctrl+край: темп · C/Ctrl+B: разрез · Ctrl+Z/Y: отмена/повтор</span>
         <div className="tl-header-actions">
-          <button type="button" className="tl-btn" disabled={!historyCounts.undo || rebuilding || saving || transcribing} title="Undo (Ctrl+Z)" aria-label="Undo" onClick={(event) => { event.currentTarget.blur(); handleUndo() }}><Undo2 size={14} /></button>
-          <button type="button" className="tl-btn" disabled={!historyCounts.redo || rebuilding || saving || transcribing} title="Redo (Ctrl+Y / Ctrl+Shift+Z)" aria-label="Redo" onClick={(event) => { event.currentTarget.blur(); handleRedo() }}><Redo2 size={14} /></button>
-          <button type="button" className="tl-btn" disabled={splittableIndex < 0 || rebuilding || saving || transcribing} title="Split selected or intersecting clip at playhead (C or Ctrl+B)" onClick={(event) => { event.currentTarget.blur(); splitAtPlayhead() }}><Scissors size={14} /> Split</button>
-          <button type="button" className="tl-btn" title="Zoom out (Ctrl + Wheel)" onClick={() => zoomBy(1 / 1.3)}><ZoomOut size={14} /></button>
-          <button type="button" className="tl-btn" title="Zoom in (Ctrl + Wheel)" onClick={() => zoomBy(1.3)}><ZoomIn size={14} /></button>
+          <select className="tl-btn tl-leveling" aria-label={audioLevelingTitle} title={audioLevelingHelp}
+            value={leveling} disabled={saving || rebuilding || transcribing || loading}
+            onChange={(event) => {
+              const next = event.currentTarget.value as AudioLeveling
+              recordHistory(toSegments(itemsRef.current))
+              setMetadata(reviewed, next)
+              setSource('edited')
+              const center = mode === 'other' ? lastCenter.current : Math.round(positionMs)
+              lastCenter.current = center
+              manualAudition.current = false
+              automaticWindow.current = null
+              clearTimeout(auditionTimer.current)
+              auditionTimer.current = undefined
+              void runPreview(center, 'edited', false)
+            }}>
+            {Object.entries(audioLevelingOptions).map(([value, label]) => <option value={value} key={value}>{audioLevelingTitle} · {label}</option>)}
+          </select>
+          <button type="button" className="tl-btn" disabled={!historyCounts.undo || rebuilding || saving || transcribing} title="Отменить (Ctrl+Z)" aria-label="Отменить" onClick={(event) => { event.currentTarget.blur(); handleUndo() }}><Undo2 size={14} /></button>
+          <button type="button" className="tl-btn" disabled={!historyCounts.redo || rebuilding || saving || transcribing} title="Повторить (Ctrl+Y / Ctrl+Shift+Z)" aria-label="Повторить" onClick={(event) => { event.currentTarget.blur(); handleRedo() }}><Redo2 size={14} /></button>
+          <button type="button" className="tl-btn" disabled={splittableIndex < 0 || rebuilding || saving || transcribing} title="Разрезать выбранный клип по курсору (C или Ctrl+B)" onClick={(event) => { event.currentTarget.blur(); splitAtPlayhead() }}><Scissors size={14} /> Разрезать</button>
+          <button type="button" className="tl-btn" title="Отдалить (Ctrl + колесо)" onClick={() => zoomBy(1 / 1.3)}><ZoomOut size={14} /></button>
+          <button type="button" className="tl-btn" title="Приблизить (Ctrl + колесо)" onClick={() => zoomBy(1.3)}><ZoomIn size={14} /></button>
           <select
             className="tl-select"
-            aria-label="Transcribe Phrases"
-            title={dirty ? 'Save timeline edits before transcribing' : undefined}
+            aria-label="Транскрибация фраз"
+            title={dirty ? 'Сохраните правки таймлайна перед транскрибацией' : undefined}
             value=""
             disabled={dirty || !!editing || loading || !durationMs || rebuilding || saving || transcribing}
             onChange={(event) => {
@@ -1089,20 +1388,20 @@ export function TimelineDock(props: TimelineDockProps) {
               if (scope === 'range' || scope === 'full') void transcribe(scope)
             }}
           >
-            <option value="" disabled>Transcribe Phrases</option>
-            <option value="range">Around Playhead</option>
-            <option value="full">Full Episode</option>
+            <option value="" disabled>Транскрибация фраз</option>
+            <option value="range">Вокруг курсора</option>
+            <option value="full">Вся серия</option>
           </select>
-          <select className="tl-select" aria-label="Preview source" value={source} onChange={(event) => { const next = event.currentTarget.value as PreviewSource; setSource(next); audition(next) }}>
-            <option value="edited">Edited RU</option>
-            <option value="original">Original RU</option>
-            <option value="jp">JP Reference</option>
+          <select className="tl-select" aria-label="Источник предпрослушки" value={source} onChange={(event) => { const next = event.currentTarget.value as PreviewSource; setSource(next); audition(next) }}>
+            <option value="edited">Изменённая RU</option>
+            <option value="original">Исходная RU</option>
+            <option value="jp">Оригинал JP</option>
           </select>
-          <button type="button" className="tl-btn" disabled={!data || rebuilding || mode === 'other'} onClick={(event) => { event.currentTarget.blur(); audition(source) }} title="Audition eight seconds of edited audio with the video">
-            <Headphones size={14} /> Preview Edit
+          <button type="button" className="tl-btn" disabled={!data || rebuilding || mode === 'other'} onClick={(event) => { event.currentTarget.blur(); audition(source) }} title="Прослушать 8 секунд изменённого аудио с видео">
+            <Headphones size={14} /> Предпрослушка
           </button>
-          {props.auditionActive && <>
-            <button type="button" className="tl-btn" aria-pressed={props.loopAudition} onClick={props.onToggleLoop}>Loop preview</button>
+          <div className="tl-audition-actions" style={{ visibility: props.auditionActive ? undefined : 'hidden' }}>
+            <button type="button" className="tl-btn" aria-pressed={props.loopAudition} onClick={props.onToggleLoop}>Повтор</button>
             <button type="button" className="tl-btn" onClick={() => {
               manualAudition.current = true
               previewRevision.current += 1
@@ -1110,31 +1409,46 @@ export function TimelineDock(props: TimelineDockProps) {
               clearTimeout(auditionTimer.current)
               auditionTimer.current = undefined
               props.onStopAudition()
-            }}>End preview</button>
-          </>}
-          {mode === 'preview' && <button type="button" className="tl-btn" onClick={onBackToFinal}>Back to Final MKV</button>}
-          <button type="button" className="tl-btn primary" disabled={!dirty || saving || rebuilding || transcribing} onClick={(event) => { event.currentTarget.blur(); void save(false) }}>
-            <Save size={14} /> Save &amp; Rebuild MKV
+            }}>Стоп</button>
+          </div>
+          <button type="button" className="tl-btn" style={{ visibility: mode === 'preview' ? undefined : 'hidden' }} onClick={onBackToFinal}>К итоговому MKV</button>
+          <button type="button" className="tl-btn primary" disabled={!dirty || draggingEnv || saving || rebuilding || props.saveLocked || transcribing} onClick={(event) => { event.currentTarget.blur(); void save(false) }}>
+            <Save size={14} /> Сохранить и продолжить
           </button>
-          <button type="button" className="tl-btn primary" disabled={!dirty || saving || rebuilding || transcribing} onClick={(event) => { event.currentTarget.blur(); void save(true) }}>
-            <CheckCheck size={14} /> Save, Rebuild &amp; Approve
+          <button type="button" className="tl-btn primary" disabled={!dirty || draggingEnv || saving || rebuilding || props.saveLocked || transcribing} onClick={(event) => { event.currentTarget.blur(); void save(true) }}>
+            <CheckCheck size={14} /> Сохранить и одобрить
           </button>
-          <button type="button" className="tl-btn" aria-label="Close timeline" onClick={onClose}><X size={14} /></button>
+          <button type="button" className="tl-btn" aria-label="Закрыть таймлайн" onClick={onClose}><X size={14} /></button>
         </div>
       </header>
-      {(loading || previewing || saving || rebuilding || transcribing || auditing) && <div className="tl-progress-row">
-        {loading && <TimelineProgressBar label={progress.load?.label ?? 'Reading timeline'} percent={progress.load?.percent ?? 0} provider="CPU" elapsed={clock - started.current.load} />}
-        {previewing && <TimelineProgressBar label={progress.preview?.label ?? 'Preparing edited audio'} percent={progress.preview?.percent ?? 0} provider={progress.preview?.provider ?? 'CPU'} elapsed={clock - started.current.preview} />}
-        {transcribing && <TimelineProgressBar label="Transcribing phrases" percent={transcriptionProgress ?? 0} elapsed={clock - started.current.transcription} />}
-        {auditing && <TimelineProgressBar label="Auditing changed cuts" percent={0} provider="CPU" elapsed={clock - started.current.audit} />}
-        {(saving || rebuilding) && <TimelineProgressBar label={progress.export?.label ?? 'Preparing export'} percent={progress.export?.percent ?? 0} provider={progress.export?.provider ?? 'CPU'} elapsed={started.current.export ? clock - started.current.export : 0} />}
-      </div>}
+      <div className="tl-progress-row">
+        {(saving || rebuilding) ? <TimelineProgressBar label={progress.export?.label ?? (saving ? 'Сохранение правок' : 'Подготовка новой аудиодорожки в фоне')} percent={progress.export?.percent ?? 0} elapsed={started.current.export ? clock - started.current.export : 0} />
+          : loading ? <TimelineProgressBar label={progress.load?.label ?? 'Чтение таймлайна'} percent={progress.load?.percent ?? 0} elapsed={clock - started.current.load} />
+          : transcribing ? <TimelineProgressBar label="Распознавание речи" percent={transcriptionProgress ?? 0} elapsed={clock - started.current.transcription} />
+          : previewing ? <TimelineProgressBar label={progress.preview?.label ?? 'Подготовка прослушивания'} percent={progress.preview?.percent ?? 0} elapsed={clock - started.current.preview} />
+          : auditing ? <TimelineProgressBar label="Проверка склеек" percent={0} elapsed={clock - started.current.audit} /> : null}
+      </div>
 
       <div className="tl-scroll" ref={scrollRef} onScroll={(event) => queueScroll(event.currentTarget.scrollLeft)}>
         <div className="tl-content" style={{ width: contentWidth }} onPointerMove={moveDrag} onPointerUp={endDrag}
-          onPointerCancel={endDrag} onLostPointerCapture={endDrag}>
-          <div className="tl-row tl-ruler" style={{ height: RULER_H }} onClick={seekFromPointer}>
-            <div className="tl-label">Time</div>
+          onPointerCancel={endDrag} onLostPointerCapture={endDrag} onPointerDown={(event) => {
+            const target = event.target as Element
+            if (event.button === 0 && !target.closest('.tl-ruler')
+              && (target === event.currentTarget || target.matches('.tl-row, canvas.tl-canvas'))) {
+              onSeek(pointerTime(event.clientX))
+            }
+          }}>
+          <div className="tl-row tl-ruler" style={{ height: RULER_H }}
+            onClick={(event) => event.stopPropagation()}
+            onPointerDown={(event) => {
+              if (event.button !== 0 || (event.target as Element).closest('.tl-label')) return
+              event.currentTarget.setPointerCapture(event.pointerId)
+              onSeek(pointerTime(event.clientX))
+            }}
+            onPointerMove={(event) => {
+              if (event.currentTarget.hasPointerCapture(event.pointerId)) onSeek(pointerTime(event.clientX))
+            }}>
+            <div className="tl-label">Время</div>
             {ticks.map((tick) => (
               <span key={tick} className="tl-tick" style={{ left: left(tick) }}>{formatClock(tick, tickStep < 1_000)}</span>
             ))}
@@ -1155,7 +1469,7 @@ export function TimelineDock(props: TimelineDockProps) {
           </div>
 
           {([0, 1] as const).map((track) => <div key={track} className="tl-row" data-ru-track={track} style={{ height: laneHeight }} inert={transcribing || loading}>
-            <div className="tl-label">{track === 0 ? 'RU Main' : 'RU Overlap'}</div>
+            <div className="tl-label">{track === 0 ? 'RU Основн.' : 'RU Нахлёст'}</div>
             {track === 0 && <canvas ref={ruCanvas} className="tl-canvas" style={{ width: visibleWidth, height: laneHeight }} />}
             {visibleItems.filter(({ seg }) => trackOf(seg) === track).map((item) => {
               const seg = item.seg
@@ -1171,7 +1485,8 @@ export function TimelineDock(props: TimelineDockProps) {
                     style={{ left: left(seg.dst_start_ms), width: Math.max(6, dstDurationPx(seg, pxPerMs)) }}
                     title={`${formatClock(seg.dst_start_ms, true)} \u2013 ${formatClock(seg.dst_end_ms, true)}
 ${caption(seg)}`}
-                    onPointerDown={(event) => (seg.kind === 'Match' ? beginDrag(event, item.uid, 'move') : (event.stopPropagation(), setSelected(item.uid)))}
+                    onPointerDown={(event) => (seg.kind === 'Match' ? beginDrag(event, item.uid, 'move') : (event.stopPropagation(), setSelected(item.uid), setSelectedEnvIdx(null)))}
+                    onContextMenu={(event) => openContextMenu(event, item.uid)}
                     onDoubleClick={() => { setSelected(item.uid); setEditing({ uid: item.uid, value: seg.text ?? '' }) }}
                   >
                     {seg.kind === 'Match' && !!donor?.peaks.length && (
@@ -1180,7 +1495,7 @@ ${caption(seg)}`}
                     {seg.kind === 'Match' && (['in', 'out'] as const).map((side) => {
                       const fade = side === 'in' ? seg.fade_in_ms ?? 0 : seg.fade_out_ms ?? 0
                       return <div key={side} className={`tl-fade ${side}`} style={{ width: `${100 * Math.min(1, fade / dstDuration(seg))}%` }}>
-                        <button type="button" className="tl-fade-handle" aria-label={side === 'in' ? 'Drag fade in' : 'Drag fade out'}
+                        <button type="button" className="tl-fade-handle" aria-label={side === 'in' ? 'Плавное появление' : 'Плавное затухание'}
                           onPointerDown={(event) => beginDrag(event, item.uid, side === 'in' ? 'fade-in' : 'fade-out')} />
                       </div>
                     })}
@@ -1203,9 +1518,9 @@ ${caption(seg)}`}
                     <div
                       className="tl-lcut-tail"
                       style={{ left: left(seg.dst_end_ms), width: Math.max(4, (seg.l_cut_tail_ms ?? 0) * pxPerMs) }}
-                      title={`Isolated L-Cut vocal tail (+${seg.l_cut_tail_ms} ms)`}
+                      title={`Изолированный хвост вокала L-Cut (+${seg.l_cut_tail_ms} мс)`}
                     >
-                      <span>+{seg.l_cut_tail_ms}ms</span>
+                      <span>+{seg.l_cut_tail_ms} мс</span>
                     </div>
                   )}
                 </Fragment>
@@ -1221,10 +1536,173 @@ ${caption(seg)}`}
               }}>
               <button type="button" className="tl-btn" disabled={transcribing || loading || rebuilding}
                 onClick={() => commit(autoCrossfade(itemsRef.current, outgoing, incoming, end - start), Math.round((start + end) / 2))}>
-                Auto-Crossfade
+                Авто-кроссфейд
               </button>
             </div>
           ))}
+
+          <div className="tl-row tl-env-row" style={{ height: ENV_H }} aria-label="Огибающая громкости JP">
+            <div className="tl-label tl-env-label">
+              <span>JP Громк.</span>
+              <div className="tl-env-actions">
+                <button
+                  type="button"
+                  className={`tl-env-btn ${envIsMuted ? 'active' : ''}`}
+                  disabled={rebuilding || saving || loading || transcribing}
+                  title={envIsMuted ? 'Включить громкость JP (100%)' : 'Заглушить дорожку JP (0%)'}
+                  onClick={() => {
+                    const prev = envelopeRef.current
+                    recordHistory(toSegments(itemsRef.current), prev)
+                    const next = envIsMuted ? [] : [{ time_ms: 0, gain: 0 }]
+                    setLiveEnvelope(next)
+                    setSelectedEnvIdx(null)
+                    setSource('edited')
+                    scheduleAudition(mode === 'other' ? lastCenter.current : Math.round(positionMs))
+                  }}
+                >
+                  {envIsMuted ? 'Вкл.' : 'Тихо'}
+                </button>
+                <button
+                  type="button"
+                  className="tl-env-btn"
+                  disabled={!envelope.length || rebuilding || saving || loading || transcribing}
+                  title="Сбросить кривую громкости JP на 100%"
+                  onClick={() => {
+                    const prev = envelopeRef.current
+                    recordHistory(toSegments(itemsRef.current), prev)
+                    setLiveEnvelope([])
+                    setSelectedEnvIdx(null)
+                    setSource('edited')
+                    scheduleAudition(mode === 'other' ? lastCenter.current : Math.round(positionMs))
+                  }}
+                >
+                  Сброс
+                </button>
+              </div>
+            </div>
+            {visibleItems.filter(({ seg }) => seg.kind === 'Gap').map((item) => (
+              <div
+                key={`env-gap-${item.uid}`}
+                className="tl-env-gap"
+                style={{ left: left(item.seg.dst_start_ms), width: Math.max(2, dstDurationPx(item.seg, pxPerMs)) }}
+                title="Участок с оригинальной японской дорожкой"
+              >
+                {dstDurationPx(item.seg, pxPerMs) >= 54 && <span className="tl-env-gap-tag">JP Оригинал</span>}
+              </div>
+            ))}
+            <svg
+              ref={envelopeSvg}
+              className="tl-canvas tl-env-svg"
+              width={visibleWidth}
+              height={ENV_H}
+              viewBox={`0 0 ${visibleWidth} ${ENV_H}`}
+              onClick={addEnvelopePointFromEvent}
+              aria-label="Кривая громкости JP"
+            >
+              {[1, 0.5, 0].map((level) => (
+                <g key={level}>
+                  <line
+                    x1={0}
+                    y1={envY(level)}
+                    x2={visibleWidth}
+                    y2={envY(level)}
+                    stroke="rgba(160, 185, 215, 0.16)"
+                    strokeDasharray={level === 0.5 ? '3 3' : undefined}
+                  />
+                  <text x={4} y={envY(level) + (level === 0 ? -2 : 9)} fill="rgba(160, 185, 215, 0.45)" fontSize={8}>
+                    {Math.round(level * 100)}%
+                  </text>
+                </g>
+              ))}
+              <polygon points={envAreaAttr} fill="rgba(103, 183, 255, 0.14)" pointerEvents="none" />
+              <polyline
+                points={envPolylineAttr}
+                fill="none"
+                stroke="#67b7ff"
+                strokeWidth={2}
+                strokeDasharray={!envelope.length ? '4 3' : undefined}
+                pointerEvents="none"
+              />
+              <polyline
+                className="tl-env-hit-curve"
+                points={envPolylineAttr}
+                fill="none"
+                stroke="transparent"
+                strokeWidth={14}
+              />
+              {envVisiblePoints.map((point, offset) => {
+                const index = firstNode + offset
+                const cx = envX(point.time_ms)
+                const cy = envY(point.gain)
+                const isSel = selectedEnvIdx === index
+                return (
+                  <g key={index}>
+                    <circle
+                      className="tl-env-node"
+                      cx={cx}
+                      cy={cy}
+                      r={isSel ? 6 : 4.5}
+                      fill={point.gain <= 0.001 ? '#f06875' : isSel ? '#ffffff' : '#67b7ff'}
+                      stroke="#0e141c"
+                      strokeWidth={1.5}
+                      onClick={(event) => event.stopPropagation()}
+                      onContextMenu={(event) => {
+                        event.preventDefault()
+                        event.stopPropagation()
+                        if (rebuilding || saving || loading || transcribing) return
+                        const prev = envelopeRef.current
+                        recordHistory(toSegments(itemsRef.current), prev)
+                        setLiveEnvelope(removeEnvelopePoint(prev, index))
+                        setSelectedEnvIdx(null)
+                        setSource('edited')
+                        scheduleAudition(point.time_ms)
+                      }}
+                      onPointerDown={(event) => {
+                        if (rebuilding || saving || loading || transcribing) return
+                        event.stopPropagation()
+                        if (event.altKey && event.button === 0) {
+                          const prev = envelopeRef.current
+                          recordHistory(toSegments(itemsRef.current), prev)
+                          setLiveEnvelope(removeEnvelopePoint(prev, index))
+                          setSelectedEnvIdx(null)
+                          setSource('edited')
+                          scheduleAudition(point.time_ms)
+                          return
+                        }
+                        if (event.button !== 0) return
+                        const svgRect = event.currentTarget.ownerSVGElement?.getBoundingClientRect()
+                        if (!svgRect) return
+                        clearTimeout(auditionTimer.current)
+                        auditionTimer.current = undefined
+                        previewPending.current = null
+                        previewRevision.current += 1
+                        event.currentTarget.closest('.tl-content')?.setPointerCapture(event.pointerId)
+                        envDragRef.current = {
+                          index,
+                          pointerId: event.pointerId,
+                          origin: envelopeRef.current,
+                          moved: false,
+                          offsetX: event.clientX - svgRect.left - cx,
+                          offsetY: event.clientY - svgRect.top - cy * svgRect.height / ENV_H,
+                        }
+                        setSelected(null)
+                        setSelectedEnvIdx(index)
+                        setDraggingEnv(true)
+                        setDragBadge({
+                          text: `${formatClock(point.time_ms, true)} · ${Math.round(point.gain * 100)}%`,
+                          warn: point.gain === 0,
+                          x: event.clientX,
+                          y: event.clientY,
+                        })
+                      }}
+                    >
+                      <title>{`${formatClock(point.time_ms, true)} · ${Math.round(point.gain * 100)}% (ПКМ, Alt+клик или Delete — удалить)`}</title>
+                    </circle>
+                  </g>
+                )
+              })}
+            </svg>
+          </div>
 
           <div className="tl-row" style={{ height: QA_H }}>
             <div className="tl-label">QA</div>
@@ -1232,21 +1710,23 @@ ${caption(seg)}`}
               <button
                 key={marker.id}
                 type="button"
-                className={`tl-flag ${RISKY_CODES.has(marker.code) ? 'risky' : marker.code === 'Gap' ? 'gap' : 'minor'} ${marker.id === selectedMarkerId ? 'selected' : ''}`}
+                className={`tl-flag ${RISKY_CODES.has(marker.code) ? reviewedTimes.has(marker.timestamp_ms) ? 'reviewed' : 'risky' : marker.code === 'Gap' ? 'gap' : 'minor'} ${marker.id === selectedMarkerId ? 'selected' : ''}`}
                 style={{ left: left(marker.timestamp_ms) }}
-                title={`${marker.code} \u00b7 ${formatClock(marker.timestamp_ms, true)}\n${marker.message}`}
+                title={`${RISKY_CODES.has(marker.code) && reviewedTimes.has(marker.timestamp_ms) ? 'Риск проверен' : marker.code} \u00b7 ${formatClock(marker.timestamp_ms, true)}\n${marker.message}`}
+                onContextMenu={(event) => openContextMenu(event, undefined, RISKY_CODES.has(marker.code) ? marker.timestamp_ms : undefined)}
                 onClick={() => onMarker(marker)}
-              >{marker.code === 'Gap' ? 'G' : marker.code === 'SUBTITLE_COLLISION' ? 'S' : 'R'}</button>
+              >{marker.code === 'Gap' ? 'G' : marker.code === 'SUBTITLE_COLLISION' ? 'S' : reviewedTimes.has(marker.timestamp_ms) ? '✓' : 'R'}</button>
             ))}
             {liveCuts.filter((cut) => cut.original_ms >= renderStart && cut.original_ms <= renderEnd).map((cut, index) => (
               <button
                 key={`${cut.original_ms}-${index}`}
                 type="button"
-                className={`tl-flag ${cut.issue ? 'risky' : 'gap'}`}
+                className={`tl-flag ${reviewedTimes.has(cut.original_ms) ? 'reviewed' : cut.issue ? 'risky' : 'gap'}`}
                 style={{ left: left(cut.original_ms) }}
-                title={cut.issue?.reason.replaceAll('_', ' ') ?? 'Edited cut passed the boundary audit'}
+                title={cut.issue?.reason.replaceAll('_', ' ') ?? 'Изменённая склейка прошла проверку границы'}
+                onContextMenu={(event) => openContextMenu(event, undefined, cut.issue ? cut.original_ms : undefined)}
                 onClick={() => onSeek(cut.original_ms)}
-              >{cut.issue ? 'R' : 'G'}</button>
+              >{reviewedTimes.has(cut.original_ms) ? '✓' : cut.issue ? 'R' : 'G'}</button>
             ))}
           </div>
 
@@ -1254,14 +1734,35 @@ ${caption(seg)}`}
         </div>
       </div>
 
+      {menu && createPortal(
+        <div className="tl-context-menu" ref={menuRef} aria-label="Действия с фрагментом" onContextMenu={(event) => event.preventDefault()}>
+          <button type="button" disabled={!menuSplit} onClick={() => {
+            if (menuSplit) commit(toItems(menuSplit), menu.time)
+            setMenu(null)
+          }}>Разрезать здесь <kbd>C</kbd></button>
+          <button type="button" disabled={menuItem?.seg.kind !== 'Match'} onClick={() => {
+            if (menuItem) commit(convertToGap(itemsRef.current, menuItem.uid), menu.time)
+            setMenu(null)
+          }}>Удалить фрагмент <kbd>Delete</kbd></button>
+          <button type="button" disabled={menuRisk === undefined} onClick={() => {
+            if (menuRisk !== undefined) {
+              recordHistory(toSegments(itemsRef.current))
+              const risks = reviewedTimes.has(menuRisk)
+                ? reviewed.filter((time) => time !== menuRisk)
+                : [...reviewed, menuRisk].sort((a, b) => a - b)
+              setMetadata(risks, leveling)
+            }
+            setMenu(null)
+          }}>{menuRisk !== undefined && reviewedTimes.has(menuRisk) ? 'Вернуть пометку риска' : 'Пометить как проверенный риск'}</button>
+        </div>, document.body)}
       <div className="tl-inspector" inert={transcribing || loading}>
         {selectedItem && selectedSeg ? (
           <>
-            <span className="tl-inspector-title">Clip {items.indexOf(selectedItem) + 1} · {selectedSeg.kind}</span>
+            <span className="tl-inspector-title">Клип {items.indexOf(selectedItem) + 1} · {selectedSeg.kind === 'Match' ? 'Совпадение' : 'Пропуск'}</span>
             <input
               className="tl-text"
-              aria-label="Clip caption"
-              placeholder="Caption"
+              aria-label="Подпись клипа"
+              placeholder="Подпись"
               value={selectedSeg.text ?? ''}
               onFocus={() => { captionOriginRef.current = { uid: selectedItem.uid, segments: toSegments(itemsRef.current) } }}
               onChange={(event) => { const value = event.currentTarget.value; setLive(patchItem(itemsRef.current, selectedItem.uid, (seg) => ({ ...seg, text: value || null }))) }}
@@ -1284,21 +1785,21 @@ ${caption(seg)}`}
                   <button
                     type="button"
                     className="tl-btn"
-                    title="Clear L-Cut vocal tail extension"
+                    title="Убрать удлинение хвоста вокала L-Cut"
                     onClick={() => change(selectedItem.uid, (seg) => ({ ...seg, l_cut_tail_ms: 0 }))}
                   >
-                    L-Cut +{selectedSeg.l_cut_tail_ms}ms ×
+                    L-Cut +{selectedSeg.l_cut_tail_ms} мс ×
                   </button>
                 )}
-                <label className="tl-group">Track
+                <label className="tl-group">Дорожка
                   <select className="tl-select" value={trackOf(selectedSeg)} onChange={(event) =>
                     commit(dragWithBounds(itemsRef.current, selectedItem.uid, 'move', 0, event.currentTarget.value === '1' ? 1 : 0), centerOf(selectedSeg))}>
-                    <option value="0">RU Main</option>
-                    <option value="1">RU Overlap</option>
+                    <option value="0">RU Основная</option>
+                    <option value="1">RU Нахлёст</option>
                   </select>
                 </label>
                 {(['fade_in_ms', 'fade_out_ms'] as const).map((key) => <label key={key} className="tl-group">
-                  {key === 'fade_in_ms' ? 'Fade In (ms)' : 'Fade Out (ms)'}
+                  {key === 'fade_in_ms' ? 'Появление (мс)' : 'Затухание (мс)'}
                   <input className="tl-fade-ms" type="number" min={0} max={dstDuration(selectedSeg)} step={1} value={selectedSeg[key] ?? 0}
                     onChange={(event) => {
                       const value = clamp(Math.round(event.currentTarget.valueAsNumber || 0), 0, dstDuration(selectedSeg))
@@ -1306,7 +1807,7 @@ ${caption(seg)}`}
                         key === 'fade_in_ms' ? selectedSeg.dst_start_ms : selectedSeg.dst_end_ms)
                     }} />
                 </label>)}
-                <label className="tl-group">Tempo
+                <label className="tl-group">Темп
                   <input type="range" min={MIN_TEMPO} max={MAX_TEMPO} step={0.01} value={selectedSpeed}
                     onPointerDown={() => { sliderOriginRef.current = toSegments(itemsRef.current) }}
                     onChange={(event) => {
@@ -1319,24 +1820,24 @@ ${caption(seg)}`}
                       if (origin && JSON.stringify(origin) !== JSON.stringify(toSegments(itemsRef.current))) recordHistory(origin)
                     }} />
                 </label>
-                <button type="button" className="tl-btn" onClick={() => commit(setClipTempo(itemsRef.current, selectedItem.uid, 1, durationMs), centerOf(selectedSeg))}><RotateCcw size={12} /> Reset 1.00x</button>
-                <span className="tl-group">Length
-                  <button type="button" className="tl-btn" onClick={() => commit(dragWithBounds(itemsRef.current, selectedItem.uid, 'end', -10), selectedSeg.dst_end_ms)}>−10ms</button>
-                  <button type="button" className="tl-btn" onClick={() => commit(dragWithBounds(itemsRef.current, selectedItem.uid, 'end', 10), selectedSeg.dst_end_ms)}>+10ms</button>
+                <button type="button" className="tl-btn" onClick={() => commit(setClipTempo(itemsRef.current, selectedItem.uid, 1, durationMs), centerOf(selectedSeg))}><RotateCcw size={12} /> Сброс 1.00x</button>
+                <span className="tl-group">Длина
+                  <button type="button" className="tl-btn" onClick={() => commit(dragWithBounds(itemsRef.current, selectedItem.uid, 'end', -10), selectedSeg.dst_end_ms)}>−10 мс</button>
+                  <button type="button" className="tl-btn" onClick={() => commit(dragWithBounds(itemsRef.current, selectedItem.uid, 'end', 10), selectedSeg.dst_end_ms)}>+10 мс</button>
                 </span>
-                <span className="tl-group">Shift
-                  <button type="button" className="tl-btn" onClick={() => commit(dragClip(itemsRef.current, selectedItem.uid, 'move', -10, durationMs), centerOf(selectedSeg))}>−10ms</button>
-                  <button type="button" className="tl-btn" onClick={() => commit(dragClip(itemsRef.current, selectedItem.uid, 'move', 10, durationMs), centerOf(selectedSeg))}>+10ms</button>
+                <span className="tl-group">Сдвиг
+                  <button type="button" className="tl-btn" onClick={() => commit(dragClip(itemsRef.current, selectedItem.uid, 'move', -10, durationMs), centerOf(selectedSeg))}>−10 мс</button>
+                  <button type="button" className="tl-btn" onClick={() => commit(dragClip(itemsRef.current, selectedItem.uid, 'move', 10, durationMs), centerOf(selectedSeg))}>+10 мс</button>
                 </span>
                 <label
                   className={`tl-group ${(selectedSeg.tempo_factor ?? 1) > AUTO_ISOLATE_TEMPO ? 'tl-speed inline warn' : ''}`}
-                  title="Voice isolation also runs automatically above 1.04x for donors with one audio track"
+                  title="Изоляция вокала также запускается автоматически выше 1.04x для доноров с одной аудиодорожкой"
                 >
-                  <input type="checkbox" checked={selectedSeg.isolate_vocals ?? false} onChange={(event) => { const checked = event.currentTarget.checked; change(selectedItem.uid, (seg) => ({ ...seg, isolate_vocals: checked })) }} /> Isolate Voice
+                  <input type="checkbox" checked={selectedSeg.isolate_vocals ?? false} onChange={(event) => { const checked = event.currentTarget.checked; change(selectedItem.uid, (seg) => ({ ...seg, isolate_vocals: checked })) }} /> Изоляция голоса
                 </label>
               </>
             ) : null}
-            <label className="tl-group" title={selectedSeg.kind === 'Match' ? 'Japanese audio attenuation while isolated Russian voice is active' : 'Level offset for Japanese fallback audio'}>Ducking {(selectedSeg.ducking_db ?? DEFAULT_DUCKING_DB).toFixed(0)} dB
+            <label className="tl-group" title={selectedSeg.kind === 'Match' ? 'Приглушение японского звука во время изолированной русской речи' : 'Уровень громкости японского оригинала в пропуске'}>Приглушение {(selectedSeg.ducking_db ?? DEFAULT_DUCKING_DB).toFixed(0)} дБ
               <input type="range" min={-30} max={0} step={1} value={selectedSeg.ducking_db ?? DEFAULT_DUCKING_DB}
                 onPointerDown={() => { sliderOriginRef.current = toSegments(itemsRef.current) }}
                 onChange={(event) => {
@@ -1351,12 +1852,12 @@ ${caption(seg)}`}
                 }} />
             </label>
             {selectedSeg.kind === 'Match' ? (
-              <button type="button" className="tl-btn" onClick={() => commit(convertToGap(itemsRef.current, selectedItem.uid), centerOf(selectedSeg))}>Convert to JP Fallback</button>
+              <button type="button" className="tl-btn" onClick={() => commit(convertToGap(itemsRef.current, selectedItem.uid), centerOf(selectedSeg))}>Заменить на JP-оригинал</button>
             ) : (
-              <button type="button" className="tl-btn" title="Continues the donor timeline of the closest matched clip" onClick={() => { const next = convertGapToRu(itemsRef.current, selectedItem.uid); if (next) commit(reflow(next), centerOf(selectedSeg)); else onError('No matched clip is available to borrow donor audio from') }}>Convert Gap to RU</button>
+              <button type="button" className="tl-btn" title="Продолжает таймлайн донора ближайшего совпавшего клипа" onClick={() => { const next = convertGapToRu(itemsRef.current, selectedItem.uid); if (next) commit(reflow(next), centerOf(selectedSeg)); else onError('Нет соседнего совпавшего клипа для заимствования аудио донора') }}>Заменить пропуск на RU</button>
             )}
           </>
-        ) : <span className="tl-hint">Drag clip edges to Trim/Extend; hold Ctrl+Drag to rate-stretch; drag body across RU Main / Overlap to layer. Ctrl+Wheel zooms time; Ctrl+Shift+Wheel adjusts lane height.</span>}
+        ) : <span className="tl-hint">Потяните край клипа для обрезки/удлинения; Ctrl+край — темп; перетащите тело между RU Основная / Нахлёст для наложения. Ctrl+колесо — масштаб времени; Ctrl+Shift+колесо — высота дорожек.</span>}
       </div>
       {dragBadge && (
         <div

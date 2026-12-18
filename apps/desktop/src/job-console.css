@@ -72,7 +72,7 @@
   color: #c6d1dc;
   font: 12px/1.6 "JetBrains Mono", "Cascadia Mono", Consolas, monospace;
 }
-.job-console-line { display: grid; grid-template-columns: 9ch 12ch 6ch minmax(0, 1fr); gap: 10px; padding: 3px 12px; }
+.job-console-line { display: grid; grid-template-columns: 9ch 13ch 6ch minmax(0, 1fr); gap: 10px; padding: 3px 12px; }
 .job-console-line:hover { background: #12212a; }
 .job-console-line time { color: #889aac; }
 .job-console-stage { color: #a5bbda; }

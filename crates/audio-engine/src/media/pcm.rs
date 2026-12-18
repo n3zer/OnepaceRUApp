@@ -18,9 +18,9 @@ static DECODERS: Semaphore = Semaphore::const_new(2);
 type PcmKey = (AudioKey, u32, u64);
 // Keep at most 2 active decoded mono analysis files in RAM within the configured byte budget.
 static PCM: Cache<PcmKey, Pcm> = Cache::with_budget(2, crate::pcm_cache_budget_bytes, Pcm::bytes);
-// Keep decoded 48 kHz stereo assembly tracks (reference + up to 3 donors) in RAM within budget.
+// Keep decoded 48 kHz stereo assembly tracks (reference + donors) in RAM within budget.
 static STEREO_PCM: Cache<PcmKey, StereoPcm> =
-    Cache::with_budget(4, crate::pcm_cache_budget_bytes, StereoPcm::bytes);
+    Cache::with_budget(8, crate::pcm_cache_budget_bytes, StereoPcm::bytes);
 static EBU: Cache<AudioKey, EbuTrack> =
     Cache::with_budget(8, crate::pcm_cache_budget_bytes, |track| {
         track.pcm.bytes() + track.metadata.capacity()
@@ -28,8 +28,14 @@ static EBU: Cache<AudioKey, EbuTrack> =
 
 /// Drops decoded PCM and R128 track buffers between batch episodes to keep RSS bounded.
 pub fn clear_episode_caches() {
-    PCM.clear();
+    clear_analysis_caches();
     STEREO_PCM.clear();
+    crate::assembly::clear_leveled_caches();
+}
+
+/// Keep the bounded stereo render cache warm for desktop edits.
+pub fn clear_analysis_caches() {
+    PCM.clear();
     EBU.clear();
 }
 
@@ -38,16 +44,40 @@ pub struct StereoPcm {
     samples: Vec<f32>,
 }
 
+pub(crate) fn bytes_to_f32_sanitized(bytes: &[u8]) -> Vec<f32> {
+    let mut samples: Vec<f32> = Vec::with_capacity(bytes.len() / 4);
+    #[cfg(target_endian = "little")]
+    {
+        let usable = bytes.len() - (bytes.len() % 4);
+        samples.resize(usable / 4, 0.0_f32);
+        // SAFETY: `samples` is a freshly allocated Vec<f32> of `usable / 4` elements;
+        // copying `usable` bytes into its byte view and sanitizing non-finite values is safe on little-endian targets.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), samples.as_mut_ptr() as *mut u8, usable);
+        }
+        for sample in &mut samples {
+            if !sample.is_finite() {
+                *sample = 0.0;
+            }
+        }
+        return samples;
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        for chunk in bytes.chunks_exact(4) {
+            let sample = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            samples.push(if sample.is_finite() { sample } else { 0.0 });
+        }
+        samples
+    }
+}
+
 impl StereoPcm {
     fn from_bytes(bytes: Vec<u8>, origin_ms: f64) -> Self {
-        let samples = bytes
-            .chunks_exact(4)
-            .map(|bytes| {
-                let sample = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-                if sample.is_finite() { sample } else { 0.0 }
-            })
-            .collect();
-        Self { origin_ms, samples }
+        Self {
+            origin_ms,
+            samples: bytes_to_f32_sanitized(&bytes),
+        }
     }
 
     pub fn origin_ms(&self) -> f64 {
@@ -70,14 +100,10 @@ pub struct Pcm {
 
 impl Pcm {
     fn from_bytes(bytes: Vec<u8>, rate: u32) -> Self {
-        let samples = bytes
-            .chunks_exact(4)
-            .map(|bytes| {
-                let sample = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-                if sample.is_finite() { sample } else { 0.0 }
-            })
-            .collect();
-        Self { rate, samples }
+        Self {
+            rate,
+            samples: bytes_to_f32_sanitized(&bytes),
+        }
     }
 
     pub fn duration_ms(&self) -> u64 {

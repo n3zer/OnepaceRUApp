@@ -10,12 +10,18 @@ use anyhow::{Context, Result, bail};
 use audio_engine::{
     DonorStreams, OFFSET_QA_FILE,
     assembly::FINAL_MKV_FILE,
+    donor_resolver::{
+        DonorHttpOptions, DonorResolveRequest, DonorResolver, DonorResolverConfig,
+        DonorTransferProgress, ExtendedAppSettings, MissingDonorInfo, TorrentDownloadHook,
+        apply_settings_env, detect_single_untagged_donor_audio_stream, load_extended_settings,
+        register_job_sources, validate_media_ffprobe,
+    },
     safe_cut::{SAFE_CUT_EDL_FILE, SAFE_CUT_QA_FILE, refine_edl_file},
 };
-use clap::{Args, Subcommand};
+use clap::{Args, Subcommand, ValueEnum};
 use core_types::{Edl, JobStatus, Manifest, StageQa};
 use fetcher::{
-    CacheLease, DonorCatalog, DonorDownloadOptions, DonorDownloader, DonorProvider, DonorRelease,
+    CacheLease, DonorDownloadOptions, DonorDownloader, DonorQuality, DonorRelease,
     DownloadProgress, EpisodeRegistry, MediaCacheError, MediaCacheManager, OnePaceArchive,
     OnePaceProvider, TorrentDownloader,
 };
@@ -29,7 +35,6 @@ use serde::Deserialize;
 use storage::Repository;
 use tokio::sync::OnceCell;
 use tracing::Instrument;
-use url::Url;
 
 use super::{
     BuildAudioArgs, CalibrateArgs, IngestArgs, JobArgs, MatchArgs, audio_options, build_audio,
@@ -60,12 +65,36 @@ pub(super) struct RunJobArgs {
     /// Russian donor audio stream index to use across the selected job's donors.
     #[arg(long, requires = "job_id")]
     donor_ru_stream: Option<u32>,
+    /// Override output directory for human-readable episode exports (defaults to settings.output_dir).
+    #[arg(long, global = true)]
+    output_dir: Option<PathBuf>,
     #[arg(long, global = true, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=4))]
     cpu_limit: u8,
     #[arg(long, global = true, default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..))]
     watchdog_secs: u64,
+    /// Optional AppSettings JSON file (defaults to settings.json when present).
+    #[arg(long, global = true, default_value = "settings.json")]
+    settings: PathBuf,
+    /// Override persistent shared donor cache directory (defaults to settings.donor_cache_dir).
+    #[arg(long, global = true)]
+    donor_cache: Option<PathBuf>,
+    /// Direct donor URL, player page link, or URL template (supports `{ep}`, `{ep:02d}`, `{ep:03d}`).
+    #[arg(long, global = true)]
+    donor_url: Option<String>,
+    /// Allow fallback to another available dubbing studio when selected studio has no source.
+    #[arg(long, global = true)]
+    allow_studio_fallback: bool,
+    /// Stop execution after completing the given stage cleanly.
+    #[arg(long, global = true, value_enum)]
+    stop_after: Option<StopAfterStage>,
     #[command(subcommand)]
     action: Option<Action>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub(super) enum StopAfterStage {
+    Download,
+    Ingest,
 }
 
 #[derive(Subcommand)]
@@ -91,6 +120,15 @@ enum Action {
     Cancel,
     /// Change the selected job's priority. Higher values run first.
     Reprioritize { priority: i64 },
+    /// Probe a direct media link, HLS/DASH playlist, or anime player page URL.
+    ProbeUrl {
+        #[arg(long)]
+        url: String,
+        #[arg(long, default_value_t = 1)]
+        episode: u32,
+        #[arg(long, default_value = "")]
+        studio: String,
+    },
 }
 
 pub(super) async fn run(args: RunJobArgs) -> Result<()> {
@@ -138,7 +176,53 @@ pub(super) async fn run(args: RunJobArgs) -> Result<()> {
         Some(Action::Reprioritize { priority }) => {
             manager.reprioritize(job_id()?, priority).await?
         }
+        Some(Action::ProbeUrl {
+            url,
+            episode,
+            studio,
+        }) => {
+            let ext_settings = load_extended_settings(&args.settings)?;
+            let http_opts = ext_settings.http_options();
+            let resolver = DonorResolver::new(DonorResolverConfig::default())?;
+            let probe = resolver.probe_url(&url, episode, &studio, Some(&http_opts)).await;
+            println!("{}", serde_json::to_string_pretty(&probe)?);
+        }
         None => {
+            let started = std::time::Instant::now();
+            let data_root = args
+                .settings
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf();
+            let mut ext_settings = load_extended_settings(&args.settings)?;
+            if let Some(dir) = &args.cache_dir {
+                ext_settings.core.cache_dir = dir.to_string_lossy().into_owned();
+            }
+            if let Some(dir) = &args.donor_cache {
+                ext_settings.donor_cache_dir = dir.to_string_lossy().into_owned();
+            }
+            if let Some(cat) = &args.donor_catalog {
+                ext_settings.donor_catalog_url = Some(cat.clone());
+            }
+            if let Some(dir) = &args.output_dir {
+                ext_settings.core.output_dir = dir.to_string_lossy().into_owned();
+            }
+            ext_settings.allow_studio_fallback |= args.allow_studio_fallback;
+            ext_settings.core = ext_settings.core.normalized();
+            apply_settings_env(&data_root, &ext_settings);
+            audio_engine::apply_runtime_settings(&ext_settings.core);
+
+            let resolved_cache_dir = Some(
+                args.cache_dir
+                    .clone()
+                    .unwrap_or_else(|| resolve_rel_path(&data_root, &ext_settings.core.cache_dir)),
+            );
+            let resolved_donor_catalog = args
+                .donor_catalog
+                .clone()
+                .or_else(|| ext_settings.donor_catalog_url.clone());
+
             let selected = manager.jobs(&scope).await?;
             if args.job_id.is_some() && selected.is_empty() {
                 bail!("job is missing from the pipeline queue; enqueue its catalog episode first");
@@ -149,14 +233,18 @@ pub(super) async fn run(args: RunJobArgs) -> Result<()> {
                 .map(|job| job.event.job_id)
                 .collect();
             let repository = Repository::open(&args.database).await?;
-            let fetcher = FetcherConfig::from_env(args.cache_dir, args.donor_catalog);
+            let fetcher = FetcherConfig::from_env(resolved_cache_dir, resolved_donor_catalog);
             let mut runner = LocalRunner::new(
                 repository,
                 read_sources(args.sources.as_deref())?,
                 fetcher,
                 args.watchdog_secs,
-            );
+            )
+            .with_extended_settings(data_root, ext_settings);
             runner.donor_ru_stream = args.donor_ru_stream;
+            runner.donor_url_template = args.donor_url;
+            runner.stop_after = args.stop_after;
+            runner.validate_downloads = true;
             let runner = Arc::new(runner);
             let mut progress = manager.subscribe();
             let mut log = |event: pipeline::ProgressEvent| {
@@ -183,6 +271,9 @@ pub(super) async fn run(args: RunJobArgs) -> Result<()> {
             }
             let remaining = manager.jobs(&scope).await?;
             runner.retain_active_leases(&remaining);
+            if args.stop_after.is_some() {
+                print_stage_summary(&remaining, &ran, started.elapsed());
+            }
             let failed: Vec<_> = remaining
                 .into_iter()
                 .filter(|job| {
@@ -292,12 +383,19 @@ pub(super) struct LocalRunner {
     sources: BTreeMap<String, LocalSources>,
     fetcher: FetcherConfig,
     cache: OnceCell<MediaCacheManager>,
+    donor_resolver: OnceCell<DonorResolver>,
     leases: Mutex<BTreeMap<String, JobLeases>>,
     watchdog_secs: u64,
     pub donor_ru_stream: Option<u32>,
     pub reference_audio_stream: Option<u32>,
     data_root: PathBuf,
     settings: core_types::AppSettings,
+    extended_settings: ExtendedAppSettings,
+    donor_cache_dir: PathBuf,
+    donor_url_template: Option<String>,
+    allow_studio_fallback: bool,
+    pub(super) stop_after: Option<StopAfterStage>,
+    pub(super) validate_downloads: bool,
 }
 
 impl StageRunner for LocalRunner {
@@ -339,17 +437,25 @@ impl LocalRunner {
         fetcher: FetcherConfig,
         watchdog_secs: u64,
     ) -> Self {
+        let donor_cache_dir = fetcher.cache_dir.join("donors");
         Self {
             repository,
             sources,
             fetcher,
             cache: OnceCell::new(),
+            donor_resolver: OnceCell::new(),
             leases: Mutex::new(BTreeMap::new()),
             watchdog_secs,
             donor_ru_stream: None,
             reference_audio_stream: None,
             data_root: PathBuf::from("."),
             settings: core_types::AppSettings::default(),
+            extended_settings: ExtendedAppSettings::default(),
+            donor_cache_dir,
+            donor_url_template: None,
+            allow_studio_fallback: false,
+            stop_after: None,
+            validate_downloads: !cfg!(test),
         }
     }
 
@@ -361,6 +467,31 @@ impl LocalRunner {
         self.data_root = data_root;
         self.settings = settings.normalized();
         self
+    }
+
+    pub(super) fn with_extended_settings(
+        mut self,
+        data_root: PathBuf,
+        settings: ExtendedAppSettings,
+    ) -> Self {
+        self.donor_cache_dir = resolve_rel_path(&data_root, &settings.donor_cache_dir);
+        self.allow_studio_fallback = settings.allow_studio_fallback;
+        self.data_root = data_root;
+        self.settings = settings.core.normalized();
+        self.extended_settings = settings;
+        self
+    }
+
+    async fn resolver(&self) -> Result<&DonorResolver> {
+        self.donor_resolver
+            .get_or_try_init(|| async {
+                DonorResolver::new(DonorResolverConfig {
+                    stall_timeout: Duration::from_secs(self.watchdog_secs.min(180)),
+                    validate_ffprobe: self.validate_downloads,
+                    ..DonorResolverConfig::default()
+                })
+            })
+            .await
     }
 
     fn release_leases(&self, job_id: &str) {
@@ -475,34 +606,6 @@ impl LocalRunner {
         Ok(numbers)
     }
 
-    async fn donor_releases(
-        &self,
-        directory: &Path,
-        episode_number: u32,
-        studio: &str,
-    ) -> Result<Vec<DonorRelease>> {
-        if let Some(configured) = self.fetcher.donor_catalog.as_deref() {
-            if let Ok(url) = Url::parse(configured)
-                && matches!(url.scheme(), "http" | "https")
-            {
-                let catalog = DonorCatalog::new(url)?;
-                return Ok(catalog.releases(episode_number, Some(studio)).await?);
-            }
-            return read_local_donor_catalog(Path::new(configured), episode_number, studio);
-        }
-        for candidate in [
-            directory.join("donor_catalog.json"),
-            PathBuf::from("donor_catalog.json"),
-        ] {
-            if candidate.is_file() {
-                return read_local_donor_catalog(&candidate, episode_number, studio);
-            }
-        }
-        bail!(
-            "donor catalog is not configured; pass --donor-catalog, set ONEPACE_DONOR_CATALOG_URL, or provide sources.json"
-        )
-    }
-
     async fn download_via_fetcher(
         &self,
         item: &QueuedJob,
@@ -517,11 +620,30 @@ impl LocalRunner {
         let total_steps = 1 + episode_numbers.len();
 
         fs::create_dir_all(directory)?;
+        fs::create_dir_all(&self.donor_cache_dir)?;
         progress.report(0.0);
         write_download_checkpoint(directory, manifest_path, &mut manifest, item, 0.0)?;
 
+        let ffprobe = audio_engine::media::tool_path(Path::new("ffprobe"));
         let one_pace_path = job_sources.path().join("one_pace.mkv");
-        if !nonempty_regular_file(&one_pace_path) {
+        let need_one_pace = if nonempty_regular_file(&one_pace_path) {
+            if self.validate_downloads {
+                match validate_media_ffprobe(&ffprobe, &one_pace_path).await {
+                    Ok(_) => false,
+                    Err(err) => {
+                        tracing::warn!(%err, path = %one_pace_path.display(), "Re-downloading invalid cached One Pace file");
+                        let _ = fs::remove_file(&one_pace_path);
+                        true
+                    }
+                }
+            } else {
+                false
+            }
+        } else {
+            true
+        };
+
+        if need_one_pace {
             let archive = match self.fetcher.archive_url.as_deref() {
                 Some(url) => OnePaceArchive::with_source(url)?,
                 None => OnePaceArchive::new()?,
@@ -529,8 +651,21 @@ impl LocalRunner {
             let releases = archive.releases(&item.episode_id).await?;
             let downloader = TorrentDownloader::new(Duration::from_secs(self.watchdog_secs));
             let mut last_saved = Some(0.0);
+            let mut last_logged_bytes = 0u64;
             downloader
                 .download_preferred(&releases, &one_pace_path, |_release, dl| {
+                    if dl.downloaded_bytes.saturating_sub(last_logged_bytes) >= 5 * 1024 * 1024
+                        || dl.total_bytes.is_some_and(|t| dl.downloaded_bytes >= t)
+                    {
+                        last_logged_bytes = dl.downloaded_bytes;
+                        tracing::info!(
+                            "DL One Pace {}: {} / {} bytes transferred",
+                            item.episode_id,
+                            dl.downloaded_bytes,
+                            dl.total_bytes
+                                .map_or_else(|| "?".to_owned(), |t| t.to_string())
+                        );
+                    }
                     report_step_progress(
                         0,
                         total_steps,
@@ -547,8 +682,21 @@ impl LocalRunner {
                 .with_context(|| {
                     format!("failed to download One Pace release for {}", item.episode_id)
                 })?;
+            if self.validate_downloads {
+                validate_media_ffprobe(&ffprobe, &one_pace_path)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "downloaded One Pace file failed ffprobe validation: {}",
+                            one_pace_path.display()
+                        )
+                    })?;
+            }
         }
 
+        manifest
+            .source_paths
+            .insert("one_pace".into(), one_pace_path.clone());
         let after_one_pace = 100.0 / total_steps as f64;
         progress.report(after_one_pace);
         write_download_checkpoint(
@@ -559,64 +707,135 @@ impl LocalRunner {
             after_one_pace,
         )?;
 
+        let direct_url_tpl = manifest
+            .metadata
+            .get("donor_url_template")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned)
+            .or_else(|| self.donor_url_template.clone())
+            .or_else(|| {
+                self.extended_settings
+                    .url_template_for_studio(&item.studio)
+                    .map(str::to_owned)
+            });
+        let http_opts: DonorHttpOptions = self.extended_settings.http_options();
+
         let defaults = DonorDownloadOptions::default();
         let donor_downloader = DonorDownloader::new(DonorDownloadOptions {
             stall_timeout_secs: defaults.stall_timeout_secs.min(self.watchdog_secs),
             remux_stall_timeout_secs: defaults.remux_stall_timeout_secs.min(self.watchdog_secs),
             ..defaults
         });
+        let resolver = self.resolver().await?;
+        let leased_torrents: Arc<tokio::sync::Mutex<Vec<(u32, CacheLease)>>> =
+            Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let torrent_hook = CliTorrentHook {
+            cache: cache.clone(),
+            downloader: donor_downloader,
+            leases: leased_torrents.clone(),
+        };
 
-        let mut donor_leases = Vec::with_capacity(episode_numbers.len());
+        let mut donor_paths = Vec::with_capacity(episode_numbers.len());
+        let mut resolution_records = Vec::with_capacity(episode_numbers.len());
+        let mut resolved_studio = item.studio.clone();
+
         for (index, &episode_number) in episode_numbers.iter().enumerate() {
             let step = 1 + index;
-            let candidates = self
-                .donor_releases(directory, episode_number, &item.studio)
-                .await?;
-            if candidates.is_empty() {
-                bail!(
-                    "no donor release found for episode {episode_number} and studio {}",
-                    item.studio
-                );
-            }
+            let req = DonorResolveRequest {
+                episode_id: &item.episode_id,
+                episode_number,
+                studio: &item.studio,
+                data_root: &self.data_root,
+                job_dir: directory,
+                donor_cache_dir: &self.donor_cache_dir,
+                legacy_cache_dir: Some(&self.fetcher.cache_dir),
+                donor_catalog: self.fetcher.donor_catalog.as_deref(),
+                preferred_studios: &self.settings.preferred_studios,
+                allow_studio_fallback: self.allow_studio_fallback,
+                direct_url_template: direct_url_tpl.as_deref(),
+                http_options: Some(&http_opts),
+            };
             let mut last_saved = Some((step as f64 / total_steps as f64) * 100.0);
-            let mut acquired = None;
-            let mut last_error = None;
-            for candidate in &candidates {
-                match cache
-                    .download_donor(&donor_downloader, candidate, |dl| {
-                        report_step_progress(
-                            step,
-                            total_steps,
-                            dl,
-                            progress,
-                            directory,
-                            manifest_path,
-                            &mut manifest,
-                            item,
-                            &mut last_saved,
+            let mut last_logged_bytes = 0u64;
+            let resolved = match resolver
+                .resolve_and_download(&req, Some(&torrent_hook), &mut |dl| {
+                    if dl.downloaded_bytes.saturating_sub(last_logged_bytes) >= 5 * 1024 * 1024
+                        || dl.total_bytes.is_some_and(|t| dl.downloaded_bytes >= t)
+                    {
+                        last_logged_bytes = dl.downloaded_bytes;
+                        tracing::info!(
+                            "DL Donor EP {}: {} / {} bytes transferred",
+                            episode_number,
+                            dl.downloaded_bytes,
+                            dl.total_bytes
+                                .map_or_else(|| "?".to_owned(), |t| t.to_string())
                         );
-                    })
-                    .await
-                {
-                    Ok(lease) => {
-                        acquired = Some(lease);
-                        break;
                     }
-                    Err(error) => last_error = Some(error),
-                }
-            }
-            let lease = match acquired {
-                Some(lease) => lease,
-                None => {
-                    return Err(last_error.expect("candidates is nonempty")).with_context(|| {
-                        format!(
-                            "failed to download donor episode {episode_number} for {}",
-                            item.studio
-                        )
-                    });
+                    report_step_progress(
+                        step,
+                        total_steps,
+                        DownloadProgress {
+                            downloaded_bytes: dl.downloaded_bytes,
+                            total_bytes: dl.total_bytes,
+                        },
+                        progress,
+                        directory,
+                        manifest_path,
+                        &mut manifest,
+                        item,
+                        &mut last_saved,
+                    );
+                })
+                .await
+            {
+                Ok(resolved) => resolved,
+                Err(err) => {
+                    let reason = format!(
+                        "failed to download donor episode {episode_number} for {}: {err:#}",
+                        item.studio
+                    );
+                    let missing = MissingDonorInfo {
+                        job_id: item.event.job_id.clone(),
+                        episode_id: item.episode_id.clone(),
+                        episode_number,
+                        studio: item.studio.clone(),
+                        reason: reason.clone(),
+                    };
+                    if let Ok(val) = serde_json::to_value(&missing) {
+                        manifest.metadata.insert("needs_donor".into(), val);
+                    }
+                    let _ = write_download_checkpoint(
+                        directory,
+                        manifest_path,
+                        &mut manifest,
+                        item,
+                        (step as f64 / total_steps as f64) * 100.0,
+                    );
+                    return Err(anyhow::anyhow!("{reason}"));
                 }
             };
-            donor_leases.push(lease);
+
+            tracing::info!(
+                episode = episode_number,
+                studio = %resolved.studio_used,
+                provider = %resolved.provider,
+                origin = ?resolved.origin,
+                bytes = resolved.size_bytes,
+                path = %resolved.path.display(),
+                "Resolved and verified donor episode"
+            );
+            resolved_studio = resolved.studio_used.clone();
+            donor_paths.push(resolved.path.clone());
+            resolution_records.push(serde_json::json!({
+                "episode_number": resolved.episode_number,
+                "studio": resolved.studio_used,
+                "provider": resolved.provider,
+                "origin": format!("{:?}", resolved.origin),
+                "size_bytes": resolved.size_bytes,
+                "duration_secs": resolved.duration_secs,
+                "path": resolved.path,
+            }));
+
             let completed_pct = ((step + 1) as f64 / total_steps as f64) * 100.0;
             progress.report(completed_pct);
             write_download_checkpoint(
@@ -628,23 +847,43 @@ impl LocalRunner {
             )?;
         }
 
-        let donor_paths: Vec<PathBuf> = donor_leases
-            .iter()
-            .map(|lease| lease.path().to_path_buf())
-            .collect();
+        if let Err(err) = register_job_sources(
+            directory,
+            &item.episode_id,
+            &one_pace_path,
+            &donor_paths,
+            &resolved_studio,
+        ) {
+            tracing::warn!(%err, "Failed to write resolved job sources.json");
+        }
+
+        let locked_leases = std::mem::take(&mut *leased_torrents.lock().await);
+        let leased_eps: Vec<u32> = locked_leases.iter().map(|(ep, _)| *ep).collect();
+        let donor_leases: Vec<CacheLease> =
+            locked_leases.into_iter().map(|(_, lease)| lease).collect();
+
         manifest
             .source_paths
             .insert("one_pace".into(), one_pace_path);
         manifest
             .source_paths
             .insert("donor".into(), donor_paths[0].clone());
+        manifest.metadata.remove("needs_donor");
         manifest
             .metadata
             .insert("donors".into(), serde_json::to_value(&donor_paths)?);
         manifest.metadata.insert(
-            "leased_donor_episodes".into(),
-            serde_json::to_value(&episode_numbers)?,
+            "donor_resolution".into(),
+            serde_json::Value::Array(resolution_records),
         );
+        if leased_eps.is_empty() {
+            manifest.metadata.remove("leased_donor_episodes");
+        } else {
+            manifest.metadata.insert(
+                "leased_donor_episodes".into(),
+                serde_json::to_value(&leased_eps)?,
+            );
+        }
         write_download_checkpoint(directory, manifest_path, &mut manifest, item, 100.0)?;
 
         if let Ok(mut leases) = self.leases.lock() {
@@ -668,7 +907,8 @@ impl LocalRunner {
         let edl = directory.join(matcher::matching::EDL_FILE);
         let manifest: Option<Manifest> = read_optional_json(path)?;
         let source = self.local_source(&item.episode_id, directory)?;
-        if let Some(studio) = source.as_ref().and_then(|source| source.studio.as_deref())
+        if !self.allow_studio_fallback
+            && let Some(studio) = source.as_ref().and_then(|source| source.studio.as_deref())
             && !studio.eq_ignore_ascii_case(&item.studio)
         {
             bail!(
@@ -775,6 +1015,9 @@ impl LocalRunner {
                     self.download_via_fetcher(item, directory, path, current, progress)
                         .await?;
                 }
+                if self.stop_after == Some(StopAfterStage::Download) {
+                    return Ok(StageOutcome::Finish(FinalVerdict::AutoApprove, Vec::new()));
+                }
                 Vec::new()
             }
             Stage::Ingest => {
@@ -791,12 +1034,24 @@ impl LocalRunner {
                     .get("donor")
                     .context("missing donor media")?
                     .clone();
+                let trusted_ru_donor = manifest.metadata.contains_key("donor_resolution")
+                    || manifest.metadata.contains_key("donor_attached_url");
+                let effective_donor_ru_stream = if donor_ru_stream.is_none() && trusted_ru_donor {
+                    let ffprobe = audio_engine::media::tool_path(Path::new("ffprobe"));
+                    let auto_stream = detect_single_untagged_donor_audio_stream(&ffprobe, &donor).await;
+                    if let Some(idx) = auto_stream {
+                        tracing::info!(job_id = %job.job_id, stream = idx, "Auto-selected single untagged Russian donor audio track");
+                    }
+                    auto_stream
+                } else {
+                    donor_ru_stream
+                };
                 let report = ingest_report(IngestArgs {
                     job,
-                    one_pace,
-                    donor,
+                    one_pace: one_pace.clone(),
+                    donor: donor.clone(),
                     reference_audio_stream,
-                    donor_ru_stream,
+                    donor_ru_stream: effective_donor_ru_stream,
                     watchdog_secs,
                 })
                 .await?;
@@ -816,6 +1071,33 @@ impl LocalRunner {
                             .insert("reference_audio_stream".into(), index.into());
                     }
                     write_manifest(path, &written)?;
+                }
+                if self.stop_after == Some(StopAfterStage::Ingest) {
+                    if self.validate_downloads {
+                        let ffprobe = audio_engine::media::tool_path(Path::new("ffprobe"));
+                        validate_media_ffprobe(&ffprobe, &one_pace)
+                            .await
+                            .with_context(|| {
+                                format!("ffprobe validation failed for {}", one_pace.display())
+                            })?;
+                        let mut donor_paths = manifest
+                            .metadata
+                            .get("donors")
+                            .and_then(|v| serde_json::from_value::<Vec<PathBuf>>(v.clone()).ok())
+                            .unwrap_or_default();
+                        if donor_paths.is_empty() {
+                            donor_paths.push(donor.clone());
+                        }
+                        for dp in &donor_paths {
+                            validate_media_ffprobe(&ffprobe, dp).await.with_context(|| {
+                                format!("ffprobe validation failed for {}", dp.display())
+                            })?;
+                        }
+                    }
+                    return Ok(StageOutcome::Finish(
+                        FinalVerdict::AutoApprove,
+                        report.qa.issues,
+                    ));
                 }
                 report.qa.issues
             }
@@ -920,6 +1202,9 @@ impl LocalRunner {
                     reference_audio_stream,
                     donor_ru_stream,
                     watchdog_secs,
+                    leveling: super::LevelingArg::Off,
+                    timeline: false,
+                    no_telegram: false,
                 })
                 .await?;
                 Vec::new()
@@ -1007,23 +1292,119 @@ fn nonempty_regular_file(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
 }
 
-fn read_local_donor_catalog(
-    path: &Path,
-    episode_number: u32,
-    studio: &str,
-) -> Result<Vec<DonorRelease>> {
-    let mut releases: Vec<DonorRelease> = read_optional_json(path)?
-        .with_context(|| format!("could not find donor catalog at {}", path.display()))?;
-    let wanted = studio.trim().to_lowercase();
-    releases.retain(|release| {
-        release.episode_number == episode_number
-            && release.studio.trim().to_lowercase() == wanted
-            && (release.torrent_url.is_some()
-                || release.http_url.is_some()
-                || release.hls_url.is_some())
-    });
-    releases.sort_by_key(|release| std::cmp::Reverse((release.clean, release.quality)));
-    Ok(releases)
+fn resolve_rel_path(root: &Path, raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return root.to_path_buf();
+    }
+    let candidate = PathBuf::from(trimmed);
+    if candidate.is_absolute() {
+        candidate
+    } else {
+        root.join(candidate)
+    }
+}
+
+struct CliTorrentHook {
+    cache: MediaCacheManager,
+    downloader: DonorDownloader,
+    leases: Arc<tokio::sync::Mutex<Vec<(u32, CacheLease)>>>,
+}
+
+impl TorrentDownloadHook for CliTorrentHook {
+    fn download<'a>(
+        &'a self,
+        episode_number: u32,
+        studio: &'a str,
+        url: &'a str,
+        torrent_file: Option<&'a str>,
+        destination: &'a Path,
+        on_progress: &'a mut (dyn FnMut(DonorTransferProgress) + Send),
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            let release = DonorRelease {
+                episode_number,
+                studio: studio.to_owned(),
+                torrent_url: Some(url::Url::parse(url)?),
+                torrent_file: torrent_file.map(str::to_owned),
+                http_url: None,
+                hls_url: None,
+                quality: DonorQuality::WebDl,
+                clean: false,
+            };
+            let lease = self
+                .cache
+                .download_donor(&self.downloader, &release, |dl| {
+                    on_progress(DonorTransferProgress {
+                        downloaded_bytes: dl.downloaded_bytes,
+                        total_bytes: dl.total_bytes,
+                    });
+                })
+                .await?;
+            tokio::fs::copy(lease.path(), destination).await?;
+            self.leases.lock().await.push((episode_number, lease));
+            Ok(())
+        })
+    }
+}
+
+fn print_stage_summary(jobs: &[QueuedJob], ran: &HashSet<String>, elapsed: Duration) {
+    println!("\n=== Pipeline Stage Summary ({:.1}s) ===", elapsed.as_secs_f64());
+    let mut succeeded = 0usize;
+    let mut failed = 0usize;
+    let mut total_bytes = 0u64;
+    for job in jobs {
+        if !ran.is_empty() && !ran.contains(&job.event.job_id) {
+            continue;
+        }
+        let manifest: Option<Manifest> = read_optional_json(&job.manifest_path).ok().flatten();
+        let one_pace_bytes = manifest
+            .as_ref()
+            .and_then(|m| m.source_paths.get("one_pace"))
+            .and_then(|p| fs::metadata(p).ok())
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let donor_bytes: u64 = manifest
+            .as_ref()
+            .and_then(|m| m.metadata.get("donor_resolution"))
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| item.get("size_bytes").and_then(|b| b.as_u64()))
+                    .sum()
+            })
+            .unwrap_or(0);
+        total_bytes = total_bytes.saturating_add(one_pace_bytes).saturating_add(donor_bytes);
+        let origin = manifest
+            .as_ref()
+            .and_then(|m| m.metadata.get("donor_resolution"))
+            .and_then(|v| v.as_array())
+            .and_then(|arr| arr.first())
+            .and_then(|item| item.get("provider"))
+            .and_then(|p| p.as_str())
+            .unwrap_or("-");
+        if job.event.status == JobStatus::Failed {
+            failed += 1;
+        } else {
+            succeeded += 1;
+        }
+        let err = job.error.as_deref().unwrap_or("-");
+        println!(
+            "  {} | {} | {:?} | op={:.1}MB | donor={:.1}MB | {} | {}",
+            job.episode_id,
+            job.studio,
+            job.event.status,
+            one_pace_bytes as f64 / (1024.0 * 1024.0),
+            donor_bytes as f64 / (1024.0 * 1024.0),
+            origin,
+            err
+        );
+    }
+    println!(
+        "Totals: succeeded={succeeded} failed={failed} total_size={:.1} MB elapsed={:.1}s",
+        total_bytes as f64 / (1024.0 * 1024.0),
+        elapsed.as_secs_f64()
+    );
 }
 
 fn report_step_progress(

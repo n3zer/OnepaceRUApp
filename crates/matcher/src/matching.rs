@@ -427,7 +427,10 @@ fn report(
         QaVerdict::Warn
     };
     MatchReport {
-        edl: Edl { segments },
+        edl: Edl {
+            segments,
+            ..Default::default()
+        },
         qa: StageQa {
             stage: "match".into(),
             verdict,

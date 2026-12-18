@@ -87,6 +87,7 @@ async fn layered_preview_and_full_pcm_keep_both_voices_and_duck_the_bed() {
     second.fade_in_ms = 300;
     let edl = Edl {
         segments: vec![main, second],
+        ..Default::default()
     };
     safe_cut::validate(&edl).unwrap();
     let options = CalibrationOptions::default();
@@ -115,6 +116,7 @@ async fn layered_preview_and_full_pcm_keep_both_voices_and_duck_the_bed() {
         &full,
         &options,
         false,
+        RenderDsp::default(),
     )
     .await
     .unwrap();
@@ -144,6 +146,7 @@ async fn layered_preview_and_full_pcm_keep_both_voices_and_duck_the_bed() {
         &slice,
         &options,
         false,
+        RenderDsp::default(),
     )
     .await
     .unwrap();
@@ -235,6 +238,7 @@ async fn assembles_mixed_donors_and_japanese_gap_preserving_mkv_and_capping_mp4(
             EdlSegment::new(1_600, 3_000, EdlSegmentKind::Gap),
             matched(&stereo, 3_000, 5_000),
         ],
+        ..Default::default()
     };
     let calibration = AudioOffsetReport {
         global_offset_ms: 10.0,
@@ -243,9 +247,11 @@ async fn assembles_mixed_donors_and_japanese_gap_preserving_mkv_and_capping_mp4(
         sample_points: Vec::new(),
     };
     let output_dir = path("output");
+    let baseline = std::time::Instant::now();
     let copied = assemble(&edl, &reference, Some(&calibration), &output_dir, &options)
         .await
         .unwrap();
+    let baseline_elapsed = baseline.elapsed();
     assert!(!copied.telegram_transcoded);
     let copied_tg = copied.telegram_mp4.as_ref().unwrap();
     let copied_size = fs::metadata(copied_tg).await.unwrap().len();
@@ -302,6 +308,38 @@ async fn assembles_mixed_donors_and_japanese_gap_preserving_mkv_and_capping_mp4(
     let mobile = fs::read(copied_tg).await.unwrap();
     let atom = |name: &[u8]| mobile.windows(4).position(|bytes| bytes == name).unwrap();
     assert!(atom(b"moov") < atom(b"mdat"));
+
+    async fn video_hash(path: &Path, options: &CalibrationOptions) -> Vec<u8> {
+        let mut command = ffmpeg(options);
+        command.arg("-i").arg(path)
+            .args(["-map", "0:v:0", "-c:v", "copy", "-f", "streamhash", "-"]);
+        media::run(command, options).await.unwrap().stdout
+    }
+
+    let original_video = video_hash(&copied.final_mkv, &options.media).await;
+    let edited = Edl {
+        jp_volume_envelope: vec![EnvelopePoint { time_ms: 0, gain: 0.0 }],
+        ..edl.clone()
+    };
+    let fast = std::time::Instant::now();
+    let updated = remix(&edited, &reference, Some(&calibration), &output_dir, &options)
+        .await
+        .unwrap();
+    eprintln!("5-second fixture assembly + mux baseline {baseline_elapsed:?}, warm remix + mux {:?}", fast.elapsed());
+    assert_eq!(video_hash(&updated.final_mkv, &options.media).await, original_video);
+    let probe = probe_json(&updated.final_mkv).await;
+    let updated_streams = probe["streams"].as_array().unwrap();
+    assert_eq!(updated_streams.len(), streams.len());
+    for (before, after) in streams.iter().zip(updated_streams) {
+        assert_eq!(before["codec_name"], after["codec_name"]);
+    }
+    assert_eq!(probe["chapters"], archived["chapters"]);
+    let mut command = ffmpeg(&options.media);
+    command.arg("-i").arg(&updated.final_mkv)
+        .args(["-map", "0:a:1", "-ac", "1", "-f", "f32le", "pipe:1"]);
+    let russian = media::run(command, &options.media).await.unwrap().stdout;
+    assert!(tone(&russian, 2_000, 220.0) < 1.0);
+    assert!(tone(&russian, 500, 440.0) > 50.0);
 
     let no_tg_dir = path("no_tg");
     let no_tg = assemble(
@@ -422,6 +460,7 @@ async fn tempo_stretched_segment_and_preview_slice_render_cleanly() {
 
     let edl = Edl {
         segments: vec![stretched.clone(), downstream.clone()],
+        ..Default::default()
     };
     let job_dir = path("job");
     fs::create_dir_all(&job_dir).await.unwrap();
@@ -488,4 +527,144 @@ async fn tempo_stretched_segment_and_preview_slice_render_cleanly() {
     .unwrap();
     let full_probe = probe_json(&assembled.final_mkv).await;
     assert_eq!(full_probe["streams"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn jp_volume_envelope_ramps_smoothly_across_breakpoints_without_clicks() {
+    use core_types::{EnvelopePoint, normalize_jp_volume_envelope};
+
+    // Constant stereo signal at 0.8 amplitude over 2,000 ms (96,000 stereo frames).
+    let total_frames = 2_000 * FRAMES_PER_MS as usize;
+    let mut samples = vec![0.8_f32; total_frames * 2];
+    let envelope = normalize_jp_volume_envelope(&[
+        EnvelopePoint { time_ms: 500, gain: 1.0 },
+        EnvelopePoint { time_ms: 1_000, gain: 0.0 },
+        EnvelopePoint { time_ms: 1_500, gain: 0.0 },
+        EnvelopePoint { time_ms: 1_600, gain: 1.0 },
+    ]);
+    apply_jp_envelope_to_samples(&mut samples, 0, &envelope);
+
+    // No clipping anywhere and full attenuation at 0.0 / full level at 1.0.
+    assert!(samples.iter().all(|&s| s >= 0.0 && s <= 0.8 + 1e-6));
+    assert!((samples[200 * FRAMES_PER_MS as usize * 2] - 0.8).abs() < 1e-5);
+    assert!(samples[1_250 * FRAMES_PER_MS as usize * 2].abs() < 1e-6);
+    assert!((samples[1_800 * FRAMES_PER_MS as usize * 2] - 0.8).abs() < 1e-5);
+
+    // Smooth sample-by-sample ramp between 500ms (0.8) and 1000ms (0.0): no zipper step jumps.
+    let ramp_start = 500 * FRAMES_PER_MS as usize;
+    let ramp_end = 1_000 * FRAMES_PER_MS as usize;
+    let expected_step = 0.8 / ((ramp_end - ramp_start) as f32);
+    let mut max_step = 0.0_f32;
+    for f in ramp_start..ramp_end {
+        let cur = samples[f * 2];
+        let nxt = samples[(f + 1) * 2];
+        assert!(cur >= nxt, "ramp must decrease monotonically");
+        max_step = max_step.max((cur - nxt).abs());
+    }
+    assert!(
+        max_step < expected_step * 1.5,
+        "unexpected step jump {max_step} vs expected ~{expected_step}"
+    );
+}
+
+#[tokio::test]
+async fn preview_slice_applies_leveling_presets_without_vocal_separation() {
+    let dir = tempfile::tempdir().unwrap();
+    let job_dir = dir.path().join("job");
+    fs::create_dir_all(&job_dir).await.unwrap();
+    let reference = dir.path().join("ref.mkv");
+    let donor_mkv = dir.path().join("donor.mka");
+    let options = CalibrationOptions::default();
+
+    let mk_quiet = |path: &Path, freq: u32| {
+        let mut cmd = ffmpeg(&options);
+        cmd.args([
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("sine=frequency={freq}:sample_rate=48000:duration=6,volume=0.025"),
+            "-ac",
+            "2",
+            "-c:a",
+            "pcm_s16le",
+        ])
+        .arg(path);
+        cmd
+    };
+    media::run(mk_quiet(&reference, 220), &options).await.unwrap();
+    media::run(mk_quiet(&donor_mkv, 440), &options).await.unwrap();
+
+    let mut match_seg = matched(&donor_mkv, 0, 4_000);
+    match_seg.isolate_vocals = true;
+    let edl = Edl {
+        segments: vec![match_seg, EdlSegment::new(4_000, 6_000, EdlSegmentKind::Gap)],
+        ..Default::default()
+    };
+    let manifest = serde_json::json!({
+        "job_id": "preview-level-job",
+        "metadata": {},
+        "source_paths": { "one_pace": reference },
+        "stage": "build-audio",
+        "status": "Running",
+        "artifacts": {},
+        "created_at": "2026-12-18T00:00:00Z",
+        "updated_at": "2026-12-18T00:00:00Z"
+    });
+    fs::write(job_dir.join("manifest.json"), serde_json::to_vec(&manifest).unwrap())
+        .await
+        .unwrap();
+
+    let measure_rms = |path: PathBuf| async move {
+        let opts = CalibrationOptions::default();
+        let mut cmd = ffmpeg(&opts);
+        cmd.arg("-i")
+            .arg(&path)
+            .args(["-ac", "2", "-ar", "48000", "-f", "f32le", "pipe:1"]);
+        let raw = media::run(cmd, &opts).await.unwrap().stdout;
+        let samples = media::bytes_to_f32_sanitized(&raw);
+        slice_rms_f32(&samples)
+    };
+
+    let off_slice = render_edl_preview_slice_leveled(
+        &job_dir,
+        3_000,
+        4_000,
+        Some(edl.segments.clone()),
+        None,
+        Leveling::Off,
+        &options,
+    )
+    .await
+    .unwrap();
+    let off_rms = measure_rms(off_slice.path).await;
+
+    let gentle_slice = render_edl_preview_slice_leveled(
+        &job_dir,
+        3_000,
+        4_000,
+        Some(edl.segments.clone()),
+        None,
+        Leveling::Gentle,
+        &options,
+    )
+    .await
+    .unwrap();
+    let gentle_rms = measure_rms(gentle_slice.path).await;
+
+    let strong_slice = render_edl_preview_slice_leveled(
+        &job_dir,
+        3_000,
+        4_000,
+        Some(edl.segments.clone()),
+        None,
+        Leveling::Strong,
+        &options,
+    )
+    .await
+    .unwrap();
+    let strong_rms = measure_rms(strong_slice.path).await;
+
+    assert!(gentle_rms > off_rms * 2.0, "off={off_rms}, gentle={gentle_rms}");
+    assert!(strong_rms > gentle_rms * 1.1, "gentle={gentle_rms}, strong={strong_rms}");
+    assert!(!job_dir.join("vocal-stems").exists(), "preview must not run vocal separation");
 }

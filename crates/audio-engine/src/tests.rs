@@ -29,6 +29,7 @@ fn selects_longest_high_confidence_windows_across_the_timeline() {
             matched(70_000, 90_000, donor, 0.90),
             matched(90_000, 120_000, donor, 0.98),
         ],
+        ..Default::default()
     };
     let (chosen, end) = windows(&edl).unwrap();
     assert!((3..=5).contains(&chosen.len()));
@@ -48,6 +49,7 @@ fn selects_longest_high_confidence_windows_across_the_timeline() {
 
     let continuous = Edl {
         segments: vec![matched(0, 60_000, donor, 0.95)],
+        ..Default::default()
     };
     let (chosen, _) = windows(&continuous).unwrap();
     assert_eq!(
@@ -231,6 +233,7 @@ async fn calibrates_real_media_and_writes_ten_second_stereo_samples() {
 
     let edl = Edl {
         segments: vec![matched(0, 24_000, &donor, 0.99)],
+        ..Default::default()
     };
     let report = calibrate(
         &edl,

@@ -43,6 +43,7 @@ fn merges_adjacent_gap_events_and_counts_uncovered_edl_time() {
             matched(8_000, 9_000),
             gap(9_000, 10_000),
         ],
+        ..Default::default()
     };
     let timeline = Timeline::from_edl(&edl);
     assert_eq!(timeline.coverage_pct, 60.0);
@@ -66,6 +67,7 @@ fn overlapping_multitrack_matches_count_full_coverage_without_false_gaps() {
     seg2.track = 0;
     let edl = Edl {
         segments: vec![seg0, seg1, seg2],
+        ..Default::default()
     };
     let timeline = Timeline::from_edl(&edl);
     assert_eq!(timeline.coverage_pct, 100.0);
@@ -129,6 +131,7 @@ async fn audits_real_mkv_builds_reel_and_replaces_sqlite_findings_on_retry() {
             EdlSegment::new(3_000, 5_000, EdlSegmentKind::Gap),
             matched(5_000, 8_000),
         ],
+        ..Default::default()
     };
     let safe_cut = SafeCutReport {
         risky_cuts: 1,
@@ -211,6 +214,7 @@ async fn audits_real_mkv_builds_reel_and_replaces_sqlite_findings_on_retry() {
         &movie,
         &Edl {
             segments: vec![matched(0, 8_000)],
+            ..Default::default()
         },
         None,
         dir.path(),
@@ -290,6 +294,7 @@ async fn separates_minor_subtitle_overlaps_and_tolerates_voiceover_jumps() {
 
     let edl = Edl {
         segments: vec![matched(0, 3_000), matched(3_000, 8_000)],
+        ..Default::default()
     };
     let safe_cut = SafeCutReport {
         risky_cuts: 7,

@@ -18,7 +18,7 @@ use std::{
 
 pub use checkpoint::{MANIFEST_CHECKPOINT_KEY, ManifestCheckpoint};
 pub use core_types::{JobStatus, QaIssue};
-pub use housekeeping::post_approve_housekeeping;
+pub use housekeeping::{PublishedOutputs, post_approve_housekeeping, publish_job_outputs};
 pub use process::{ProcessError, ProcessOutput, run_process_streaming, run_process_with_watchdog};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;

@@ -1,10 +1,13 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
-import { CheckCircle2, Cpu, FolderOpen, RotateCcw, Save, Settings as SettingsIcon, Sparkles, TriangleAlert, Volume2, X } from 'lucide-react'
-import { api, native, type AppSettings, type RuntimeDiagnostics } from './api'
+import { CheckCircle2, ChevronDown, Cpu, FolderOpen, RotateCcw, Save, Settings as SettingsIcon, Sparkles, TriangleAlert, Volume2, X } from 'lucide-react'
+import { api, native, audioLevelingHelp, audioLevelingOptions, audioLevelingTitle, type AudioLeveling, type AppSettings, type RuntimeDiagnostics } from './api'
+import { POPULAR_DUB_STUDIOS } from './ui-locale'
 
 export const DEFAULT_APP_SETTINGS: AppSettings = {
   jobs_dir: 'jobs',
+  audio_leveling: 'gentle',
   cache_dir: 'cache',
+  output_dir: 'output',
   export_library_dir: null,
   models_dir: 'models',
   ffmpeg_path: '',
@@ -20,7 +23,13 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   max_auto_stretch: 1.13,
   max_l_cut_ms: 450,
   auto_approve_min_score: 85.0,
-  preferred_studios: ['AniLibria', 'AniMedia', 'Shachiburi'],
+  preferred_studios: [...POPULAR_DUB_STUDIOS],
+  donor_cache_dir: 'cache/donors',
+  donor_catalog_url: null,
+  allow_studio_fallback: false,
+  default_donor_url_templates: {},
+  donor_user_agent: null,
+  donor_cookie: null,
 }
 
 function StatusPill({ ok, label, detail }: { ok: boolean; label: string; detail: string }) {
@@ -48,8 +57,14 @@ export function SettingsDialog({
   const [form, setForm] = useState<AppSettings>(() => ({
     ...initial,
     preferred_studios: [...initial.preferred_studios],
+    default_donor_url_templates: { ...(initial.default_donor_url_templates ?? {}) },
   }))
   const [studiosText, setStudiosText] = useState(() => initial.preferred_studios.join(', '))
+  const [templatesText, setTemplatesText] = useState(() =>
+    Object.entries(initial.default_donor_url_templates ?? {})
+      .map(([k, v]) => `${k}=${v}`)
+      .join('\n'),
+  )
   const [diag, setDiag] = useState<RuntimeDiagnostics | null>(null)
   const [probing, setProbing] = useState(false)
   const [saving, setSaving] = useState(false)
@@ -101,10 +116,23 @@ export function SettingsDialog({
       .split(',')
       .map((item) => item.trim())
       .filter(Boolean)
+    const templates: Record<string, string> = {}
+    for (const line of templatesText.split('\n')) {
+      const idx = line.indexOf('=')
+      if (idx <= 0) continue
+      const studioKey = line.slice(0, idx).trim()
+      const tplVal = line.slice(idx + 1).trim()
+      if (studioKey && tplVal) templates[studioKey] = tplVal
+    }
     return {
       ...form,
       export_library_dir: form.export_library_dir?.trim() || null,
       libmpv_path: form.libmpv_path?.trim() || null,
+      donor_cache_dir: form.donor_cache_dir?.trim() || 'cache/donors',
+      donor_catalog_url: form.donor_catalog_url?.trim() || null,
+      donor_user_agent: form.donor_user_agent?.trim() || null,
+      donor_cookie: form.donor_cookie?.trim() || null,
+      default_donor_url_templates: templates,
       preferred_studios: studios.length ? studios : [...DEFAULT_APP_SETTINGS.preferred_studios],
     }
   }
@@ -129,9 +157,11 @@ export function SettingsDialog({
     setForm({
       ...DEFAULT_APP_SETTINGS,
       preferred_studios: [...DEFAULT_APP_SETTINGS.preferred_studios],
+      default_donor_url_templates: {},
     })
     setStudiosText(DEFAULT_APP_SETTINGS.preferred_studios.join(', '))
-    setNotice('Reset form to default values (click Save to apply).')
+    setTemplatesText('')
+    setNotice('Значения сброшены к стандартным (нажмите «Сохранить» для применения).')
     void runProbe(DEFAULT_APP_SETTINGS)
   }
 
@@ -148,15 +178,15 @@ export function SettingsDialog({
       <div className="dialog-heading">
         <div className="dialog-icon"><SettingsIcon size={20} /></div>
         <div>
-          <h2 id="settings-dialog-title">Workspace & Engine Settings</h2>
+          <h2 id="settings-dialog-title">Настройки среды и движка</h2>
           {diag && (
             <p className="settings-subtitle">
-              {diag.portable_mode ? 'Portable config: ' : 'Config file: '}
+              {diag.portable_mode ? 'Портативный конфиг: ' : 'Файл настроек: '}
               <code>{diag.settings_path}</code>
             </p>
           )}
         </div>
-        <button type="button" className="icon-button" onClick={onClose} aria-label="Close settings">
+        <button type="button" className="icon-button" onClick={onClose} aria-label="Закрыть настройки">
           <X size={19} />
         </button>
       </div>
@@ -166,11 +196,11 @@ export function SettingsDialog({
           <section className="settings-section">
             <header className="settings-section-head">
               <FolderOpen size={15} />
-              <h3>Paths &amp; Library</h3>
+              <h3>Пути и библиотека</h3>
             </header>
             <div className="settings-grid">
               <label className="settings-field">
-                <span>Jobs directory</span>
+                <span>Папка задач</span>
                 <div className="path-input-row">
                   <input
                     value={form.jobs_dir}
@@ -181,15 +211,15 @@ export function SettingsDialog({
                     type="button"
                     className="secondary-button"
                     disabled={!native}
-                    onClick={() => void browse('directory', 'Select Jobs Directory', (p) => setForm((c) => ({ ...c, jobs_dir: p })))}
+                    onClick={() => void browse('directory', 'Выберите папку задач', (p) => setForm((c) => ({ ...c, jobs_dir: p })))}
                   >
-                    Browse
+                    Обзор
                   </button>
                 </div>
               </label>
 
               <label className="settings-field">
-                <span>Cache directory</span>
+                <span>Папка кэша</span>
                 <div className="path-input-row">
                   <input
                     value={form.cache_dir}
@@ -200,34 +230,72 @@ export function SettingsDialog({
                     type="button"
                     className="secondary-button"
                     disabled={!native}
-                    onClick={() => void browse('directory', 'Select Cache Directory', (p) => setForm((c) => ({ ...c, cache_dir: p })))}
+                    onClick={() => void browse('directory', 'Выберите папку кэша', (p) => setForm((c) => ({ ...c, cache_dir: p })))}
                   >
-                    Browse
+                    Обзор
                   </button>
                 </div>
               </label>
 
               <label className="settings-field">
-                <span>Clean Export Library folder (AutoApprove episodes)</span>
+                <span>Папка кэша доноров</span>
                 <div className="path-input-row">
                   <input
-                    value={form.export_library_dir ?? ''}
-                    onChange={(e) => setForm({ ...form, export_library_dir: e.target.value })}
-                    placeholder="Optional — leave blank to keep inside jobs/"
+                    value={form.donor_cache_dir}
+                    onChange={(e) => setForm({ ...form, donor_cache_dir: e.target.value })}
+                    placeholder="cache/donors"
                   />
                   <button
                     type="button"
                     className="secondary-button"
                     disabled={!native}
-                    onClick={() => void browse('directory', 'Select Export Library Folder', (p) => setForm((c) => ({ ...c, export_library_dir: p })))}
+                    onClick={() => void browse('directory', 'Выберите папку кэша доноров', (p) => setForm((c) => ({ ...c, donor_cache_dir: p })))}
                   >
-                    Browse
+                    Обзор
                   </button>
                 </div>
               </label>
 
               <label className="settings-field">
-                <span>AI Models directory (Whisper &amp; Kim_Vocal_2)</span>
+                <span>Папка вывода (ссылки по аркам и сериям)</span>
+                <div className="path-input-row">
+                  <input
+                    value={form.output_dir}
+                    onChange={(e) => setForm({ ...form, output_dir: e.target.value })}
+                    placeholder="output"
+                  />
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    disabled={!native}
+                    onClick={() => void browse('directory', 'Выберите папку вывода', (p) => setForm((c) => ({ ...c, output_dir: p })))}
+                  >
+                    Обзор
+                  </button>
+                </div>
+              </label>
+
+              <label className="settings-field">
+                <span>Папка чистового экспорта (для AutoApprove)</span>
+                <div className="path-input-row">
+                  <input
+                    value={form.export_library_dir ?? ''}
+                    onChange={(e) => setForm({ ...form, export_library_dir: e.target.value })}
+                    placeholder="Необязательно — оставьте пустым для хранения в jobs/"
+                  />
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    disabled={!native}
+                    onClick={() => void browse('directory', 'Выберите папку чистового экспорта', (p) => setForm((c) => ({ ...c, export_library_dir: p })))}
+                  >
+                    Обзор
+                  </button>
+                </div>
+              </label>
+
+              <label className="settings-field">
+                <span>Папка ИИ-моделей (Whisper и Kim_Vocal_2)</span>
                 <div className="path-input-row">
                   <input
                     value={form.models_dir}
@@ -238,78 +306,84 @@ export function SettingsDialog({
                     type="button"
                     className="secondary-button"
                     disabled={!native}
-                    onClick={() => void browse('directory', 'Select Models Directory', (p) => setForm((c) => ({ ...c, models_dir: p })))}
+                    onClick={() => void browse('directory', 'Выберите папку моделей', (p) => setForm((c) => ({ ...c, models_dir: p })))}
                   >
-                    Browse
+                    Обзор
                   </button>
                 </div>
               </label>
 
               <label className="settings-field">
-                <span>FFmpeg binary path</span>
+                <span>Путь к FFmpeg</span>
                 <div className="path-input-row">
                   <input
                     value={form.ffmpeg_path}
                     onChange={(e) => setForm({ ...form, ffmpeg_path: e.target.value })}
-                    placeholder="Auto-detect from PATH or app folder"
+                    placeholder="Автопоиск в PATH или папке приложения"
                   />
                   <button
                     type="button"
                     className="secondary-button"
                     disabled={!native}
-                    onClick={() => void browse('file', 'Select ffmpeg executable', (p) => setForm((c) => ({ ...c, ffmpeg_path: p })))}
+                    onClick={() => void browse('file', 'Выберите исполняемый файл ffmpeg', (p) => setForm((c) => ({ ...c, ffmpeg_path: p })))}
                   >
-                    Browse
+                    Обзор
                   </button>
                 </div>
               </label>
 
               <label className="settings-field">
-                <span>FFprobe binary path</span>
+                <span>Путь к FFprobe</span>
                 <div className="path-input-row">
                   <input
                     value={form.ffprobe_path}
                     onChange={(e) => setForm({ ...form, ffprobe_path: e.target.value })}
-                    placeholder="Auto-detect from PATH or app folder"
+                    placeholder="Автопоиск в PATH или папке приложения"
                   />
                   <button
                     type="button"
                     className="secondary-button"
                     disabled={!native}
-                    onClick={() => void browse('file', 'Select ffprobe executable', (p) => setForm((c) => ({ ...c, ffprobe_path: p })))}
+                    onClick={() => void browse('file', 'Выберите исполняемый файл ffprobe', (p) => setForm((c) => ({ ...c, ffprobe_path: p })))}
                   >
-                    Browse
+                    Обзор
                   </button>
                 </div>
               </label>
 
               <label className="settings-field">
-                <span>libmpv DLL path (optional native player)</span>
+                <span>Путь к libmpv DLL (встроенный плеер)</span>
                 <div className="path-input-row">
                   <input
                     value={form.libmpv_path ?? ''}
                     onChange={(e) => setForm({ ...form, libmpv_path: e.target.value })}
-                    placeholder="Auto-detect libmpv-2.dll or WebView2 fallback"
+                    placeholder="Автопоиск libmpv-2.dll или резервный WebView2"
                   />
                   <button
                     type="button"
                     className="secondary-button"
                     disabled={!native}
-                    onClick={() => void browse('file', 'Select libmpv-2.dll', (p) => setForm((c) => ({ ...c, libmpv_path: p })))}
+                    onClick={() => void browse('file', 'Выберите файл libmpv-2.dll', (p) => setForm((c) => ({ ...c, libmpv_path: p })))}
                   >
-                    Browse
+                    Обзор
                   </button>
                 </div>
               </label>
             </div>
 
+            <label className="settings-field" title={audioLevelingHelp}>
+              <span>{audioLevelingTitle}</span>
+              <select value={form.audio_leveling} onChange={(event) => setForm({ ...form, audio_leveling: event.currentTarget.value as AudioLeveling })}>
+                {Object.entries(audioLevelingOptions).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+              </select>
+            </label>
             <label className="settings-toggle">
               <input
                 type="checkbox"
                 checked={form.auto_clean_cache_on_approve}
                 onChange={(e) => setForm({ ...form, auto_clean_cache_on_approve: e.target.checked })}
               />
-              <span>Auto-clean temporary vocal stems and intermediate files when an episode reaches AutoApprove</span>
+              <span>Автоматически очищать временные вокальные дорожки и промежуточные файлы при AutoApprove</span>
             </label>
 
             <label className="settings-toggle">
@@ -318,14 +392,14 @@ export function SettingsDialog({
                 checked={form.generate_telegram_mp4}
                 onChange={(e) => setForm({ ...form, generate_telegram_mp4: e.target.checked })}
               />
-              <span>Also generate lossless copy telegram.mp4 alongside final.mkv</span>
+              <span>Также создавать копию telegram.mp4 без перекодирования рядом с final.mkv</span>
             </label>
           </section>
 
           <section className="settings-section">
             <header className="settings-section-head">
               <Cpu size={15} />
-              <h3>Hardware &amp; Runtime Diagnostics</h3>
+              <h3>Оборудование и диагностика</h3>
               <button
                 type="button"
                 className="secondary-button settings-probe-btn"
@@ -333,31 +407,34 @@ export function SettingsDialog({
                 onClick={() => void runProbe(buildPayload())}
               >
                 <Sparkles size={14} />
-                {probing ? 'Testing…' : 'Test & Auto-Detect'}
+                {probing ? 'Проверка…' : 'Проверить и найти'}
               </button>
             </header>
 
             <div className="settings-grid settings-grid-3">
               <label className="settings-field">
-                <span>Inference device</span>
-                <select
-                  value={form.inference_device}
-                  onChange={(e) =>
-                    setForm({
-                      ...form,
-                      inference_device: e.target.value as AppSettings['inference_device'],
-                    })
-                  }
-                >
-                  <option value="auto">Auto (CUDA → DirectML → CPU)</option>
-                  <option value="cuda">CUDA (NVIDIA GPU)</option>
-                  <option value="directml">DirectML (Windows GPU)</option>
-                  <option value="cpu">CPU only</option>
-                </select>
+                <span>Устройство инференса</span>
+                <span className="select-wrap">
+                  <select
+                    value={form.inference_device}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        inference_device: e.target.value as AppSettings['inference_device'],
+                      })
+                    }
+                  >
+                    <option value="auto">Авто (CUDA → DirectML → CPU)</option>
+                    <option value="cuda">CUDA (видеокарта NVIDIA)</option>
+                    <option value="directml">DirectML (GPU Windows)</option>
+                    <option value="cpu">Только CPU</option>
+                  </select>
+                  <ChevronDown size={15} />
+                </span>
               </label>
 
               <label className="settings-field">
-                <span>Render threads (0 = auto)</span>
+                <span>Потоки рендера (0 = авто)</span>
                 <input
                   type="number"
                   min={0}
@@ -368,7 +445,7 @@ export function SettingsDialog({
               </label>
 
               <label className="settings-field">
-                <span>PCM cache budget (MB)</span>
+                <span>Лимит кэша PCM (МБ)</span>
                 <input
                   type="number"
                   min={256}
@@ -386,11 +463,11 @@ export function SettingsDialog({
               <div className="diag-grid">
                 <StatusPill ok={diag.ffmpeg.ok} label="FFmpeg" detail={diag.ffmpeg.detail} />
                 <StatusPill ok={diag.kim_vocal_2.ok} label="Kim_Vocal_2.onnx" detail={diag.kim_vocal_2.detail} />
-                <StatusPill ok={diag.whisper_model.ok} label="Whisper model" detail={diag.whisper_model.detail} />
+                <StatusPill ok={diag.whisper_model.ok} label="Модель Whisper" detail={diag.whisper_model.detail} />
                 <StatusPill
                   ok={!diag.inference_provider.resolved.includes('CPU') || form.inference_device === 'cpu'}
-                  label={`Inference: ${diag.inference_provider.resolved}`}
-                  detail={`Selected: ${diag.inference_provider.selected} · Last active: ${diag.inference_provider.active}`}
+                  label={`Инференс: ${diag.inference_provider.resolved}`}
+                  detail={`Выбрано: ${diag.inference_provider.selected} · Активно: ${diag.inference_provider.active}`}
                 />
               </div>
             )}
@@ -399,12 +476,12 @@ export function SettingsDialog({
           <section className="settings-section">
             <header className="settings-section-head">
               <Volume2 size={15} />
-              <h3>Audio &amp; Self-Healing</h3>
+              <h3>Аудио и автокоррекция</h3>
             </header>
 
             <div className="settings-grid">
               <label className="settings-field">
-                <span>Default JP ducking ({form.default_ducking_db.toFixed(1)} dB)</span>
+                <span>Приглушение JP по умолчанию ({form.default_ducking_db.toFixed(1)} дБ)</span>
                 <input
                   type="range"
                   min={-30}
@@ -416,7 +493,7 @@ export function SettingsDialog({
               </label>
 
               <label className="settings-field">
-                <span>AutoApprove minimum QA score ({Math.round(form.auto_approve_min_score)})</span>
+                <span>Мин. оценка QA для AutoApprove ({Math.round(form.auto_approve_min_score)})</span>
                 <input
                   type="range"
                   min={50}
@@ -428,7 +505,7 @@ export function SettingsDialog({
               </label>
 
               <label className="settings-field">
-                <span>Max Auto-Rate-Stretch ({form.max_auto_stretch.toFixed(2)}x)</span>
+                <span>Макс. авто-растяжение темпа ({form.max_auto_stretch.toFixed(2)}x)</span>
                 <input
                   type="range"
                   min={1.04}
@@ -440,7 +517,7 @@ export function SettingsDialog({
               </label>
 
               <label className="settings-field">
-                <span>Max L-Cut vocal tail (ms)</span>
+                <span>Макс. L-Cut хвост вокала (мс)</span>
                 <input
                   type="number"
                   min={0}
@@ -460,21 +537,64 @@ export function SettingsDialog({
                 checked={form.enable_self_healing}
                 onChange={(e) => setForm({ ...form, enable_self_healing: e.target.checked })}
               />
-              <span>Enable closed-loop autonomous speech-cut self-healing pass after audit</span>
+              <span>Включить автоматическое исправление речевых склеек после QA-аудита</span>
             </label>
           </section>
 
           <section className="settings-section">
             <header className="settings-section-head">
-              <h3>Dubbing Defaults</h3>
+              <h3>Настройки озвучки и доноров</h3>
             </header>
+            <div className="settings-grid">
+              <label className="settings-field">
+                <span>URL каталога доноров (JSON или локальный путь)</span>
+                <input
+                  value={form.donor_catalog_url ?? ''}
+                  onChange={(e) => setForm({ ...form, donor_catalog_url: e.target.value })}
+                  placeholder="https://…/donor_catalog.json или путь к donor_catalog.json"
+                />
+              </label>
+              <label className="settings-field">
+                <span>Предпочитаемые студии (через запятую, первая по умолчанию)</span>
+                <input
+                  value={studiosText}
+                  onChange={(e) => setStudiosText(e.target.value)}
+                  placeholder="AniLibria, Опурус, Студийная Банда"
+                />
+              </label>
+              <label className="settings-field">
+                <span>User-Agent для сайтов (необяз.)</span>
+                <input
+                  value={form.donor_user_agent ?? ''}
+                  onChange={(e) => setForm({ ...form, donor_user_agent: e.target.value })}
+                  placeholder="По умолчанию используется браузерный Chrome User-Agent"
+                />
+              </label>
+              <label className="settings-field">
+                <span>Cookie для защищённых сайтов (необяз.)</span>
+                <input
+                  value={form.donor_cookie ?? ''}
+                  onChange={(e) => setForm({ ...form, donor_cookie: e.target.value })}
+                  placeholder="cf_clearance=…; session=…"
+                />
+              </label>
+            </div>
             <label className="settings-field">
-              <span>Preferred studios (comma-separated, first entry is default)</span>
-              <input
-                value={studiosText}
-                onChange={(e) => setStudiosText(e.target.value)}
-                placeholder="AniLibria, AniMedia, Shachiburi"
+              <span>Шаблоны URL по умолчанию для студий (по строке: Студия=https://…/{'{ep:03d}'}.mp4)</span>
+              <textarea
+                rows={2}
+                value={templatesText}
+                onChange={(e) => setTemplatesText(e.target.value)}
+                placeholder={'Shachiburi=https://cdn.example/shachiburi/ep_{ep:03d}.mkv\nAniDUB=https://cdn.example/anidub/{ep}.mp4'}
               />
+            </label>
+            <label className="settings-toggle">
+              <input
+                type="checkbox"
+                checked={form.allow_studio_fallback}
+                onChange={(e) => setForm({ ...form, allow_studio_fallback: e.target.checked })}
+              />
+              <span>Использовать резервную студию из списка выше, если у выбранной нет источника для серии</span>
             </label>
           </section>
         </div>
@@ -485,15 +605,15 @@ export function SettingsDialog({
         <div className="dialog-footer settings-footer">
           <button type="button" className="secondary-button" disabled={saving} onClick={handleReset}>
             <RotateCcw size={14} />
-            Reset to Defaults
+            Сбросить по умолчанию
           </button>
           <div className="settings-footer-right">
             <button type="button" className="secondary-button" disabled={saving} onClick={onClose}>
-              Cancel
+              Отмена
             </button>
             <button type="submit" className="primary-button" disabled={saving}>
               <Save size={15} />
-              {saving ? 'Saving…' : 'Save'}
+              {saving ? 'Сохранение…' : 'Сохранить'}
             </button>
           </div>
         </div>

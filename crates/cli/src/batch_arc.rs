@@ -6,7 +6,7 @@ use std::{
     time::Instant,
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use clap::Args;
 use core_types::{AppSettings, EpisodeCatalogEntry, JobStatus};
 use pipeline::{
@@ -50,6 +50,9 @@ pub(super) struct BatchArcArgs {
     /// Optional AppSettings JSON file.
     #[arg(long, default_value = "settings.json")]
     settings: PathBuf,
+    /// Override output directory for human-readable episode exports (defaults to settings.output_dir).
+    #[arg(long)]
+    output_dir: Option<PathBuf>,
     /// Override One Pace Japanese audio stream index.
     #[arg(long)]
     reference_audio_stream: Option<u32>,
@@ -84,6 +87,108 @@ pub(super) struct FetchOnepaceArgs {
     /// Timeout in seconds per torrent operation.
     #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(u64).range(1..))]
     watchdog_secs: u64,
+}
+
+#[derive(Args)]
+pub(super) struct ExportCompletedArgs {
+    /// SQLite database path.
+    #[arg(long, default_value = "onepace.db")]
+    database: PathBuf,
+    /// Optional AppSettings JSON file.
+    #[arg(long, default_value = "settings.json")]
+    settings: PathBuf,
+    /// Override jobs root directory (defaults to settings.jobs_dir).
+    #[arg(long)]
+    jobs_dir: Option<PathBuf>,
+    /// Override output directory (defaults to settings.output_dir).
+    #[arg(long)]
+    output_dir: Option<PathBuf>,
+    /// Also publish finished NeedsReview jobs in addition to AutoApprove jobs.
+    #[arg(long, default_value_t = false)]
+    include_needs_review: bool,
+}
+
+pub(super) async fn export_completed(args: ExportCompletedArgs) -> Result<()> {
+    let mut app_settings = load_app_settings(&args.settings)?;
+    if let Some(dir) = args.output_dir {
+        app_settings.output_dir = dir.to_string_lossy().into_owned();
+    }
+    if let Some(dir) = args.jobs_dir {
+        app_settings.jobs_dir = dir.to_string_lossy().into_owned();
+    }
+    app_settings = app_settings.normalized();
+    let data_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let jobs_dir = resolve_rel(&data_root, &app_settings.jobs_dir);
+    let output_dir = resolve_rel(&data_root, &app_settings.output_dir);
+
+    let repository = Repository::open(&args.database).await?;
+    let manager = PipelineManager::open(&args.database, &jobs_dir, 1).await?;
+    let catalog = repository.list_episodes_with_progress().await?;
+    let jobs = manager.jobs(&RunScope::All).await?;
+
+    let mut exported_jobs = 0usize;
+    let mut linked_files = 0usize;
+    let mut copied_files = 0usize;
+    let mut skipped_jobs = 0usize;
+
+    for job in jobs {
+        let eligible = job.event.queue_state == QueueState::Finished
+            && (job.event.status == JobStatus::AutoApprove
+                || (args.include_needs_review && job.event.status == JobStatus::NeedsReview));
+        if !eligible {
+            continue;
+        }
+        let job_dir = resolve_job_dir(&data_root, &jobs_dir, &job.manifest_path, &job.event.job_id);
+        if !job_dir.is_dir() {
+            skipped_jobs += 1;
+            continue;
+        }
+        let res = pipeline::publish_job_outputs(
+            &data_root,
+            &job_dir,
+            &job.episode_id,
+            &catalog,
+            &app_settings,
+        )?;
+        if res.mkv.is_some() || res.mp4.is_some() {
+            exported_jobs += 1;
+            linked_files += res.linked;
+            copied_files += res.copied;
+            if let Some(mkv) = &res.mkv {
+                println!("  [MKV] {}", mkv.display());
+            }
+            if let Some(mp4) = &res.mp4 {
+                println!("  [MP4] {}", mp4.display());
+            }
+        } else {
+            skipped_jobs += 1;
+        }
+    }
+
+    println!(
+        "Export completed to '{}': episodes={} linked={} copied={} skipped={}",
+        output_dir.display(),
+        exported_jobs,
+        linked_files,
+        copied_files,
+        skipped_jobs,
+    );
+    Ok(())
+}
+
+fn resolve_job_dir(data_root: &Path, jobs_dir: &Path, manifest_path: &Path, job_id: &str) -> PathBuf {
+    let resolved_manifest = if manifest_path.is_absolute() {
+        manifest_path.to_path_buf()
+    } else if data_root.join(manifest_path).is_file() {
+        data_root.join(manifest_path)
+    } else {
+        jobs_dir.join(job_id).join("manifest.json")
+    };
+    resolved_manifest
+        .parent()
+        .filter(|dir| dir.is_dir())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| jobs_dir.join(job_id))
 }
 
 pub(super) async fn fetch_onepace(args: FetchOnepaceArgs) -> Result<()> {
@@ -190,7 +295,11 @@ pub(super) async fn fetch_onepace(args: FetchOnepaceArgs) -> Result<()> {
 pub(super) async fn run(args: BatchArcArgs) -> Result<()> {
     super::init_logging("batch-arc")?;
 
-    let app_settings = load_app_settings(&args.settings)?;
+    let mut app_settings = load_app_settings(&args.settings)?;
+    if let Some(dir) = &args.output_dir {
+        app_settings.output_dir = dir.to_string_lossy().into_owned();
+        app_settings = app_settings.normalized();
+    }
     audio_engine::apply_runtime_settings(&app_settings);
     let data_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     apply_tool_env(&data_root, &app_settings);
@@ -408,15 +517,7 @@ async fn print_summary_table(
 }
 
 fn load_app_settings(path: &Path) -> Result<AppSettings> {
-    if path.is_file() {
-        let raw = fs::read(path).with_context(|| format!("could not read {}", path.display()))?;
-        let bytes = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&raw);
-        let parsed: AppSettings = serde_json::from_slice(bytes)
-            .with_context(|| format!("invalid JSON in {}", path.display()))?;
-        Ok(parsed.normalized())
-    } else {
-        Ok(AppSettings::default().normalized())
-    }
+    Ok(audio_engine::donor_resolver::load_extended_settings(path)?.core)
 }
 
 fn resolve_rel(root: &Path, raw: &str) -> PathBuf {
@@ -429,18 +530,9 @@ fn resolve_rel(root: &Path, raw: &str) -> PathBuf {
 }
 
 fn apply_tool_env(data_root: &Path, settings: &AppSettings) {
-    let apply = |key: &str, raw: &str| {
-        if raw.trim().is_empty() {
-            return;
-        }
-        let path = resolve_rel(data_root, raw);
-        if path.is_file() {
-            // SAFETY: invoked at CLI batch startup before spawning pipeline worker tasks.
-            unsafe {
-                std::env::set_var(key, path);
-            }
-        }
+    let ext = audio_engine::donor_resolver::ExtendedAppSettings {
+        core: settings.clone(),
+        ..audio_engine::donor_resolver::ExtendedAppSettings::default()
     };
-    apply("ONEPACE_FFMPEG_PATH", &settings.ffmpeg_path);
-    apply("ONEPACE_FFPROBE_PATH", &settings.ffprobe_path);
+    audio_engine::donor_resolver::apply_settings_env(data_root, &ext);
 }

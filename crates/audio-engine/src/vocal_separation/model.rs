@@ -3,18 +3,29 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail, ensure};
 use half::f16;
 
-const MODEL_FILE: &str = "Kim_Vocal_2.weights-fp16-v1.onnx";
+pub const MODEL_FILE: &str = "Kim_Vocal_2.weights-fp16-v1.onnx";
 // Kim Vocal 2 by KimberleyJensen, distributed by Ultimate Vocal Remover.
 const SOURCE: &str = "https://huggingface.co/Politrees/UVR_resources/resolve/0472e5cd4e0f77b95ca2df7a8162992e6799fa49/MDXNet_models/Kim_Vocal_2.onnx";
-const SOURCE_BYTES: usize = 66_759_214;
+pub const SOURCE_BYTES: usize = 66_759_214;
 const SOURCE_SHA256: &str = "ce74ef3b6a6024ce44211a07be9cf8bc6d87728cc852a68ab34eb8e58cde9c8b";
 
+pub fn is_cached(dir: &Path) -> bool {
+    dir.join(MODEL_FILE).is_file()
+}
+
 pub(super) async fn cached_model(dir: &Path) -> Result<PathBuf> {
+    cached_model_with_progress(dir, |_, _| {}).await
+}
+
+pub async fn cached_model_with_progress(
+    dir: &Path,
+    on_progress: impl FnMut(u64, u64) + Send,
+) -> Result<PathBuf> {
     static DOWNLOAD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _lock = DOWNLOAD.lock().await;
     let path = dir.join(MODEL_FILE);
     if !path.is_file() {
-        let data = super::download(SOURCE, SOURCE_BYTES, SOURCE_SHA256)
+        let data = super::download_with_progress(SOURCE, SOURCE_BYTES, SOURCE_SHA256, on_progress)
             .await
             .context("Could not download the Kim Vocal 2 model")?;
         let path = path.clone();

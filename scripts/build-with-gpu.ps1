@@ -1,5 +1,8 @@
 $ErrorActionPreference = 'Stop'
-$runtime = Join-Path $PSScriptRoot '../models/onnxruntime-1.24.2-x86_64'
+$repoRoot = Split-Path -Parent $PSScriptRoot
+$runtime = Join-Path $repoRoot 'models/onnxruntime-1.24.2-x86_64'
+$ffmpegDir = Join-Path $repoRoot 'models/ffmpeg'
+$stagingDir = Join-Path $repoRoot 'apps/desktop/src-tauri/resources'
 
 function Get-ArchiveSha256($Path) {
     $stream = [IO.File]::OpenRead($Path)
@@ -12,14 +15,18 @@ function Get-ArchiveSha256($Path) {
     }
 }
 
+function Test-RealBinary($Path, [long]$MinBytes = 1048576) {
+    (Test-Path -LiteralPath $Path -PathType Leaf) -and ((Get-Item -LiteralPath $Path).Length -ge $MinBytes)
+}
+
 function Install-Libmpv {
-    if ($env:ONEPACE_LIBMPV_PATH -and (Test-Path -LiteralPath $env:ONEPACE_LIBMPV_PATH)) { return }
+    if ($env:ONEPACE_LIBMPV_PATH -and (Test-RealBinary $env:ONEPACE_LIBMPV_PATH)) { return }
     $repo = Split-Path -Parent $PSScriptRoot
     $mpvRuntime = Join-Path $repo 'models/mpv'
     $target = Join-Path $mpvRuntime 'libmpv-2.dll'
-    if (Test-Path -LiteralPath $target -PathType Leaf) { return }
+    if (Test-RealBinary $target) { return }
     foreach ($directory in @("$repo/bin", "$repo/models", "$repo/apps/desktop/src-tauri/bin", "$repo/apps/desktop/src-tauri/resources") + ($env:Path -split ';')) {
-        if ($directory -and (Test-Path -LiteralPath (Join-Path $directory 'libmpv-2.dll') -PathType Leaf)) { return }
+        if ($directory -and (Test-RealBinary (Join-Path $directory 'libmpv-2.dll'))) { return }
     }
     switch ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()) {
         'X64' {
@@ -48,8 +55,9 @@ function Install-Libmpv {
         if ($LASTEXITCODE -ne 0 -or $entries.Count -ne 1) { throw 'Could not locate libmpv-2.dll in the archive' }
         $extract = Start-Process -FilePath $tar -ArgumentList @('-xOf', ('"{0}"' -f $archive), $entries[0]) -RedirectStandardOutput $stage -WindowStyle Hidden -Wait -PassThru
         if ($extract.ExitCode -ne 0 -or (Get-Item -LiteralPath $stage).Length -eq 0) { throw 'Could not extract libmpv-2.dll' }
+        if (Test-Path -LiteralPath $target) { [IO.File]::Delete($target) }
         try { [IO.File]::Move($stage, $target) } catch {
-            if (!(Test-Path -LiteralPath $target -PathType Leaf)) { throw }
+            if (!(Test-RealBinary $target)) { throw }
         }
     } finally {
         [IO.File]::Delete($archive)
@@ -92,9 +100,84 @@ function Find-VulkanSdk {
     }
 }
 
+function Install-FfmpegEssentials {
+    $ffmpegOut = Join-Path $ffmpegDir 'ffmpeg.exe'
+    $ffprobeOut = Join-Path $ffmpegDir 'ffprobe.exe'
+    if ((Test-Path -LiteralPath $ffmpegOut -PathType Leaf) -and (Test-Path -LiteralPath $ffprobeOut -PathType Leaf)) { return }
+    if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { return }
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [IO.Directory]::CreateDirectory($ffmpegDir) | Out-Null
+    $archive = [IO.Path]::GetTempFileName()
+    try {
+        Write-Host 'Downloading Windows x64 essentials FFmpeg + FFprobe'
+        $ProgressPreference = 'SilentlyContinue'
+        Invoke-WebRequest -UseBasicParsing -Uri 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip' -OutFile $archive -TimeoutSec 300
+        $zip = [IO.Compression.ZipFile]::OpenRead($archive)
+        try {
+            foreach ($name in @('ffmpeg.exe', 'ffprobe.exe')) {
+                $entry = $zip.Entries | Where-Object { $_.FullName -like "*/bin/$name" -or $_.FullName -eq "bin/$name" } | Select-Object -First 1
+                if (!$entry) { throw "Missing $name inside ffmpeg-release-essentials.zip" }
+                $dest = Join-Path $ffmpegDir $name
+                $stage = "$dest.$PID.tmp"
+                try {
+                    [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $stage, $true)
+                    if (Test-Path -LiteralPath $dest) { [IO.File]::Delete($dest) }
+                    [IO.File]::Move($stage, $dest)
+                } finally {
+                    if (Test-Path -LiteralPath $stage) { [IO.File]::Delete($stage) }
+                }
+            }
+        } finally { $zip.Dispose() }
+    } finally {
+        if (Test-Path -LiteralPath $archive) { [IO.File]::Delete($archive) }
+    }
+}
+
+function Stage-RuntimeFile($Source, $Name) {
+    if ($Source -and (Test-RealBinary $Source)) {
+        [IO.Directory]::CreateDirectory($stagingDir) | Out-Null
+        $dest = Join-Path $stagingDir $Name
+        $srcItem = Get-Item -LiteralPath $Source
+        if (!(Test-Path -LiteralPath $dest) -or ((Get-Item -LiteralPath $dest).Length -ne $srcItem.Length) -or ($srcItem.LastWriteTimeUtc -gt (Get-Item -LiteralPath $dest).LastWriteTimeUtc)) {
+            Copy-Item -LiteralPath $Source -Destination $dest -Force
+        }
+    }
+}
+
+function Sync-BundledResources {
+    [IO.Directory]::CreateDirectory($stagingDir) | Out-Null
+    foreach ($tool in @('ffmpeg.exe', 'ffprobe.exe')) {
+        $staged = Join-Path $ffmpegDir $tool
+        if (!(Test-Path -LiteralPath $staged -PathType Leaf)) {
+            $cmd = Get-Command $tool -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($cmd) { $staged = $cmd.Source }
+        }
+        Stage-RuntimeFile $staged $tool
+    }
+    $mpvCandidate = if ($env:ONEPACE_LIBMPV_PATH -and (Test-Path -LiteralPath $env:ONEPACE_LIBMPV_PATH -PathType Leaf)) {
+        $env:ONEPACE_LIBMPV_PATH
+    } else {
+        Join-Path $repoRoot 'models/mpv/libmpv-2.dll'
+    }
+    Stage-RuntimeFile $mpvCandidate 'libmpv-2.dll'
+    foreach ($dll in @('onnxruntime.dll', 'DirectML.dll')) {
+        Stage-RuntimeFile (Join-Path $runtime $dll) $dll
+    }
+    foreach ($cliCandidate in @(
+        (Join-Path $repoRoot 'target/release/onepace-cli.exe'),
+        (Join-Path $repoRoot 'target/debug/onepace-cli.exe')
+    )) {
+        if (Test-Path -LiteralPath $cliCandidate -PathType Leaf) {
+            Stage-RuntimeFile $cliCandidate 'onepace-cli.exe'
+            break
+        }
+    }
+}
+
 $sdk = $null
-if ($args[0] -eq '--prepare') {
+if ($args[0] -eq '--prepare' -or $args[0] -eq '--bundle') {
     try { Install-Libmpv } catch { Write-Warning "libmpv bootstrap failed. $_" }
+    try { Install-FfmpegEssentials } catch { Write-Warning "FFmpeg bootstrap failed. $_" }
 }
 if ($env:ONEPACE_CPU_ONLY -ne '1' -and $env:PROCESSOR_ARCHITECTURE -eq 'AMD64') {
     try {
@@ -104,13 +187,43 @@ if ($env:ONEPACE_CPU_ONLY -ne '1' -and $env:PROCESSOR_ARCHITECTURE -eq 'AMD64') 
     } catch { Write-Warning "DirectML unavailable. ONNX can use CPU. $_" }
     try {
         $sdk = Find-VulkanSdk
-        if (!$sdk) {
+        if (!$sdk -and !$env:CI) {
             winget install --id KhronosGroup.VulkanSDK -e --silent --accept-package-agreements --accept-source-agreements
             $sdk = Find-VulkanSdk
         }
     } catch { Write-Warning "Vulkan installation failed. $_" }
 }
+Sync-BundledResources
 if ($args[0] -eq '--prepare') { exit 0 }
+if ($args[0] -eq '--bundle') {
+    if ($sdk) {
+        $env:VULKAN_SDK = $sdk
+        $env:Path = "$sdk\Bin;$env:Path"
+        Write-Host "Using Vulkan SDK $sdk"
+    }
+    Write-Host 'Building release onepace-cli...'
+    if ($sdk) {
+        cargo build --release -p onepace-cli --features vulkan
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warning 'Vulkan CLI build failed. Retrying without Vulkan.'
+            cargo build --release -p onepace-cli
+        }
+    } else {
+        cargo build --release -p onepace-cli
+    }
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    Stage-RuntimeFile (Join-Path $repoRoot 'target/release/onepace-cli.exe') 'onepace-cli.exe'
+    foreach ($req in @('ffmpeg.exe', 'ffprobe.exe', 'libmpv-2.dll', 'onnxruntime.dll', 'DirectML.dll', 'onepace-cli.exe')) {
+        if (!(Test-RealBinary (Join-Path $stagingDir $req))) {
+            throw "Missing or invalid staged runtime binary required for bundle: $req in $stagingDir"
+        }
+    }
+    Push-Location (Join-Path $repoRoot 'apps/desktop')
+    try {
+        npm run tauri -- build
+        exit $LASTEXITCODE
+    } finally { Pop-Location }
+}
 if ($args[0] -notin 'run','check','test','build') { $args = @('build','-p','onepace-cli') + $args }
 if ($sdk) {
     $env:VULKAN_SDK = $sdk

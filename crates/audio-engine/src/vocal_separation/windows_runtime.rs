@@ -29,10 +29,20 @@ pub(super) fn capabilities() -> RuntimeCapabilities {
 pub(super) fn candidates(models: &Path) -> impl Iterator<Item = PathBuf> {
     let folder = format!("onnxruntime-1.24.2-{}", std::env::consts::ARCH);
     let exe = std::env::current_exe().ok();
-    let adjacent = exe
-        .as_deref()
-        .and_then(Path::parent)
-        .map(|p| p.join("models"));
+    let exe_dir = exe.as_deref().and_then(Path::parent);
+    let direct_bundled: Vec<PathBuf> = exe_dir
+        .into_iter()
+        .flat_map(|dir| {
+            [
+                dir.join(RUNTIME),
+                dir.join("bin").join(RUNTIME),
+                dir.join("resources").join(RUNTIME),
+                dir.join("resources").join("bin").join(RUNTIME),
+                dir.join("resources").join("models").join(&folder).join(RUNTIME),
+            ]
+        })
+        .collect();
+    let adjacent = exe_dir.map(|p| p.join("models"));
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
         .nth(2)
@@ -41,13 +51,14 @@ pub(super) fn candidates(models: &Path) -> impl Iterator<Item = PathBuf> {
     std::env::var_os("ORT_DYLIB_PATH")
         .map(PathBuf::from)
         .into_iter()
+        .chain(direct_bundled)
         .chain(
             [adjacent, workspace, Some(models.to_owned())]
                 .into_iter()
                 .flatten()
-                .map(move |root| root.join(&folder).join(RUNTIME))
-                .filter(|p| p.is_file()),
+                .map(move |root| root.join(&folder).join(RUNTIME)),
         )
+        .filter(|p| p.is_file())
 }
 
 pub(super) async fn initialize(models: &Path) -> Result<RuntimeCapabilities> {

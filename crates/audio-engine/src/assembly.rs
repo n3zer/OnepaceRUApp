@@ -1,6 +1,11 @@
 //! Assemble a timeline-length Russian mix and publish playback containers.
 
 mod layered;
+mod leveling;
+pub use leveling::Leveling;
+pub(crate) fn clear_leveled_caches() {
+    leveling::clear_leveled_caches();
+}
 mod mux;
 #[cfg(test)]
 mod tests;
@@ -20,10 +25,12 @@ use std::{
 };
 
 use core_types::{
-    AudioOffsetReport, DEFAULT_DUCKING_DB, Edl, EdlSegment, EdlSegmentKind, Manifest,
+    AudioOffsetReport, DEFAULT_DUCKING_DB, Edl, EdlSegment, EdlSegmentKind, EnvelopePoint,
+    Manifest,
 };
 use serde::Deserialize;
 use tokio::{fs, process::Command, sync::Semaphore, task::JoinSet};
+use tracing::Instrument;
 
 use crate::{CalibrationError, CalibrationOptions, DonorStreams, media, safe_cut};
 
@@ -73,13 +80,74 @@ pub async fn assemble(
     output_dir: &Path,
     options: &AssemblyOptions,
 ) -> Result<AssemblyOutput, CalibrationError> {
+    assemble_inner(edl, reference, calibration, output_dir, options, false, RenderDsp::default()).await
+}
+
+/// Rebuild a mix against unchanged source timing, copying the video from the
+/// existing export so previously repaired video timestamps are preserved.
+pub async fn remix(
+    edl: &Edl,
+    reference: &Path,
+    calibration: Option<&AudioOffsetReport>,
+    output_dir: &Path,
+    options: &AssemblyOptions,
+) -> Result<AssemblyOutput, CalibrationError> {
+    assemble_inner(edl, reference, calibration, output_dir, options, true, RenderDsp { cached_stems_only: true, ..Default::default() }).await
+}
+
+#[derive(Clone, Copy, Default)]
+struct RenderDsp {
+    leveling: Leveling,
+    cached_stems_only: bool,
+    two_pass: bool,
+}
+
+/// Timeline exports preserve the existing video and use the warm vocal stems for mix edits.
+pub async fn assemble_timeline(
+    edl: &Edl,
+    reference: &Path,
+    calibration: Option<&AudioOffsetReport>,
+    output_dir: &Path,
+    options: &AssemblyOptions,
+    leveling: Leveling,
+    mix_only: bool,
+) -> Result<AssemblyOutput, CalibrationError> {
+    let reuse_video = output_dir.join(FINAL_MKV_FILE).is_file();
+    assemble_inner(edl, reference, calibration, output_dir, options, reuse_video,
+        RenderDsp { leveling, cached_stems_only: mix_only, two_pass: false }).await
+}
+
+/// Initial desktop export with the selected leveling preset.
+pub async fn assemble_leveled(
+    edl: &Edl,
+    reference: &Path,
+    calibration: Option<&AudioOffsetReport>,
+    output_dir: &Path,
+    options: &AssemblyOptions,
+    leveling: Leveling,
+) -> Result<AssemblyOutput, CalibrationError> {
+    assemble_inner(edl, reference, calibration, output_dir, options, false,
+        RenderDsp { leveling, cached_stems_only: false, two_pass: true }).await
+}
+
+async fn assemble_inner(
+    edl: &Edl,
+    reference: &Path,
+    calibration: Option<&AudioOffsetReport>,
+    output_dir: &Path,
+    options: &AssemblyOptions,
+    reuse_video: bool,
+    dsp: RenderDsp,
+) -> Result<AssemblyOutput, CalibrationError> {
     safe_cut::validate(edl)?;
     let (offset, slope) = parse_calibration(calibration)?;
 
+    let probe_started = std::time::Instant::now();
     let reference_media = media::probe(reference, &options.media).await?;
     let japanese = reference_media.reference(reference, options.media.reference_japanese_stream)?;
     let reference_gain_db =
         gain_for_target(media::integrated_lufs(reference, japanese, &options.media).await?);
+    tracing::info!(elapsed_ms = probe_started.elapsed().as_millis() as u64, "Проверка формата и исходной громкости");
     let timeline_end = if edl.duration_ms() > 0 {
         edl.duration_ms()
     } else {
@@ -110,7 +178,8 @@ pub async fn assemble(
         .prefix(".audio-")
         .tempdir_in(output_dir)?;
     let pcm_path = work.path().join("joined.f32le");
-    render_pcm(
+    let dsp_started = std::time::Instant::now();
+    Box::pin(render_pcm(
         edl,
         0,
         timeline_end,
@@ -126,8 +195,11 @@ pub async fn assemble(
         &pcm_path,
         &options.media,
         true,
-    )
+        dsp,
+    ))
     .await?;
+    tracing::info!(leveling = ?dsp.leveling, elapsed_ms = dsp_started.elapsed().as_millis() as u64, "Подготовка дорожек и DSP");
+    let mux_started = std::time::Instant::now();
 
     let staged_mkv = work.path().join("final.mkv.part");
     mux::archival(
@@ -135,6 +207,7 @@ pub async fn assemble(
         &reference_media,
         &pcm_path,
         &staged_mkv,
+        reuse_video.then_some(final_mkv.as_path()),
         &options.media,
     )
     .await?;
@@ -145,6 +218,7 @@ pub async fn assemble(
         .sync_all()
         .await?;
 
+    tracing::info!(reuse_video, elapsed_ms = mux_started.elapsed().as_millis() as u64, "Кодирование AAC и сборка MKV");
     let (telegram_mp4, telegram_transcoded) = if options.generate_telegram_mp4 {
         let staged_mp4 = work.path().join("telegram.mp4.part");
         let transcoded = mux::telegram(
@@ -191,6 +265,23 @@ async fn protect_source(path: &Path, destinations: &[&Path]) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+pub(super) fn apply_jp_envelope_to_samples(
+    samples: &mut [f32],
+    start_frame: u64,
+    envelope: &[EnvelopePoint],
+) {
+    if envelope.is_empty() {
+        return;
+    }
+    for (idx, stereo) in samples.chunks_exact_mut(2).enumerate() {
+        let frame = start_frame + idx as u64;
+        let time_ms = frame as f64 / FRAMES_PER_MS as f64;
+        let gain = core_types::evaluate_envelope_gain(envelope, time_ms);
+        stereo[0] *= gain;
+        stereo[1] *= gain;
+    }
 }
 
 /// Renders a versioned audio preview snippet centered around
@@ -244,29 +335,84 @@ pub async fn render_edl_preview_slice_details(
     segments_override: Option<Vec<EdlSegment>>,
     base_options: &CalibrationOptions,
 ) -> Result<PreviewSlice, CalibrationError> {
+    render_edl_preview_slice_with_envelope(
+        job_dir,
+        center_ms,
+        window_ms,
+        segments_override,
+        None,
+        base_options,
+    )
+    .await
+}
+
+pub async fn render_edl_preview_slice_with_envelope(
+    job_dir: &Path,
+    center_ms: u64,
+    window_ms: u64,
+    segments_override: Option<Vec<EdlSegment>>,
+    envelope_override: Option<Vec<EnvelopePoint>>,
+    base_options: &CalibrationOptions,
+) -> Result<PreviewSlice, CalibrationError> {
+    render_preview_inner(job_dir, center_ms, window_ms, segments_override,
+        envelope_override, RenderDsp::default(), base_options).await
+}
+
+pub async fn render_edl_preview_slice_leveled(
+    job_dir: &Path,
+    center_ms: u64,
+    window_ms: u64,
+    segments_override: Option<Vec<EdlSegment>>,
+    envelope_override: Option<Vec<EnvelopePoint>>,
+    leveling: Leveling,
+    base_options: &CalibrationOptions,
+) -> Result<PreviewSlice, CalibrationError> {
+    render_preview_inner(job_dir, center_ms, window_ms, segments_override,
+        envelope_override, RenderDsp { leveling, cached_stems_only: true, two_pass: false },
+        base_options).await
+}
+
+async fn render_preview_inner(
+    job_dir: &Path,
+    center_ms: u64,
+    window_ms: u64,
+    segments_override: Option<Vec<EdlSegment>>,
+    envelope_override: Option<Vec<EnvelopePoint>>,
+    dsp: RenderDsp,
+    base_options: &CalibrationOptions,
+) -> Result<PreviewSlice, CalibrationError> {
     let manifest: Option<Manifest> = read_optional_json(&job_dir.join("manifest.json")).await?;
     let ingest: Option<IngestHints> = read_optional_json(&job_dir.join("ingest_qa.json")).await?;
     let calibration: Option<AudioOffsetReport> =
         read_optional_json(&job_dir.join(crate::OFFSET_QA_FILE)).await?;
 
+    let load_saved_edl = || async {
+        let safe = job_dir.join(crate::safe_cut::SAFE_CUT_EDL_FILE);
+        if let Some(found) = read_optional_json::<Edl>(&safe).await? {
+            return Ok::<Option<Edl>, CalibrationError>(Some(found));
+        }
+        let fallback_edl = manifest
+            .as_ref()
+            .and_then(|item| item.artifacts.get("edl"))
+            .map(|path| core_types::resolve_job_file(job_dir, path))
+            .unwrap_or_else(|| job_dir.join("edl.json"));
+        Ok(read_optional_json(&fallback_edl).await?)
+    };
+
     let mut edl = match segments_override {
-        Some(segments) => Edl { segments },
+        Some(segments) => Edl {
+            segments,
+            jp_volume_envelope: envelope_override.unwrap_or_default(),
+        },
         None => {
-            let safe = job_dir.join(crate::safe_cut::SAFE_CUT_EDL_FILE);
-            if let Some(found) = read_optional_json(&safe).await? {
-                found
-            } else {
-                let fallback_edl = manifest
-                    .as_ref()
-                    .and_then(|item| item.artifacts.get("edl"))
-                    .map(|path| core_types::resolve_job_file(job_dir, path))
-                    .unwrap_or_else(|| job_dir.join("edl.json"));
-                read_optional_json(&fallback_edl)
-                    .await?
-                    .ok_or(CalibrationError::InvalidEdl)?
+            let mut saved = load_saved_edl().await?.ok_or(CalibrationError::InvalidEdl)?;
+            if let Some(envelope) = envelope_override {
+                saved.jp_volume_envelope = envelope;
             }
+            saved
         }
     };
+    edl.jp_volume_envelope = core_types::normalize_jp_volume_envelope(&edl.jp_volume_envelope);
     edl.resolve_donors(job_dir);
     safe_cut::validate(&edl)?;
     let (offset, slope) = parse_calibration(calibration.as_ref())?;
@@ -378,6 +524,7 @@ pub async fn render_edl_preview_slice_details(
         &pcm_path,
         &media_opts,
         false,
+        dsp,
     )
     .await?;
 
@@ -475,6 +622,51 @@ pub(super) fn parse_calibration(
 
 type DonorTracks<'a> = BTreeMap<&'a PathBuf, (f64, u32, f64, bool)>;
 
+async fn preload_donor_tracks(
+    donor_files: Vec<PathBuf>,
+    destinations: &[&Path],
+    options: &CalibrationOptions,
+    measure_loudness: bool,
+) -> Result<BTreeMap<PathBuf, (f64, u32, f64, bool)>, CalibrationError> {
+    let dests: Vec<PathBuf> = destinations.iter().map(|p| (*p).to_owned()).collect();
+    let mut set = JoinSet::new();
+    for donor_file in donor_files {
+        let options = options.clone();
+        let dests = dests.clone();
+        set.spawn(async move {
+            let dest_refs: Vec<&Path> = dests.iter().map(PathBuf::as_path).collect();
+            protect_source(&donor_file, &dest_refs).await?;
+            let media = media::probe(&donor_file, &options).await?;
+            let explicit = options
+                .donor_streams
+                .get(&donor_file)
+                .copied()
+                .unwrap_or_default();
+            let (_, russian) = media.donor(&donor_file, explicit)?;
+            let gain_db = if measure_loudness {
+                gain_for_target(media::integrated_lufs(&donor_file, russian, &options).await?)
+            } else {
+                0.0
+            };
+            Ok::<_, CalibrationError>((
+                donor_file,
+                (
+                    media.origin_ms,
+                    russian,
+                    gain_db,
+                    media.has_single_audio_track(),
+                ),
+            ))
+        });
+    }
+    let mut map = BTreeMap::new();
+    while let Some(res) = set.join_next().await {
+        let (path, info) = res.map_err(io::Error::other)??;
+        map.insert(path, info);
+    }
+    Ok(map)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn donor_clip<'a>(
     donor_file: &'a PathBuf,
@@ -564,6 +756,7 @@ async fn render_pcm(
     pcm_path: &Path,
     options: &CalibrationOptions,
     measure_loudness: bool,
+    dsp: RenderDsp,
 ) -> Result<(), CalibrationError> {
     let end_ms = start_ms
         .checked_add(duration_ms)
@@ -581,7 +774,7 @@ async fn render_pcm(
             || segment.fade_out_ms != 0
             || segment.l_cut_tail_ms != 0
     }) {
-        return layered::render(
+        return Box::pin(layered::render(
             edl,
             start_ms,
             duration_ms,
@@ -597,13 +790,16 @@ async fn render_pcm(
             pcm_path,
             options,
             measure_loudness,
-        )
+            dsp,
+        ))
         .await;
     }
     let full = spans(edl, end_ms);
     let sliced = slice_spans(&full, start_ms, end_ms);
+    let envelope = core_types::normalize_jp_volume_envelope(&edl.jp_volume_envelope);
     render_pcm_for_spans(
         &sliced,
+        &envelope,
         duration_ms,
         reference,
         reference_media,
@@ -617,6 +813,7 @@ async fn render_pcm(
         pcm_path,
         options,
         measure_loudness,
+        dsp,
     )
     .await
 }
@@ -663,6 +860,8 @@ struct PieceTask {
     left: u64,
     right: u64,
     frames: u64,
+    timeline_start_frames: u64,
+    is_gap: bool,
     bed: OwnedClip,
     clip: OwnedClip,
     separate: bool,
@@ -674,6 +873,7 @@ struct PieceTask {
 #[allow(clippy::too_many_arguments)]
 async fn render_pcm_for_spans(
     spans: &[Span<'_>],
+    envelope: &[EnvelopePoint],
     expected_duration_ms: u64,
     reference: &Path,
     reference_media: &media::Media,
@@ -687,8 +887,26 @@ async fn render_pcm_for_spans(
     pcm_path: &Path,
     options: &CalibrationOptions,
     measure_loudness: bool,
+    dsp: RenderDsp,
 ) -> Result<(), CalibrationError> {
+    let unique_donors: Vec<PathBuf> = spans
+        .iter()
+        .filter_map(|span| match span.kind {
+            EdlSegmentKind::Match { donor_file, .. } => Some(donor_file.to_owned()),
+            EdlSegmentKind::Gap => None,
+        })
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let preloaded = preload_donor_tracks(unique_donors, destinations, options, measure_loudness).await?;
     let mut donors = BTreeMap::new();
+    for span in spans {
+        if let EdlSegmentKind::Match { donor_file, .. } = span.kind
+            && let Some(&info) = preloaded.get(donor_file)
+        {
+            donors.insert(donor_file, info);
+        }
+    }
     let mut left = 0;
     let mut tasks = Vec::with_capacity(spans.len());
 
@@ -751,6 +969,8 @@ async fn render_pcm_for_spans(
             left,
             right,
             frames,
+            timeline_start_frames: start * FRAMES_PER_MS,
+            is_gap: span.is_gap(),
             bed,
             clip,
             separate,
@@ -763,6 +983,7 @@ async fn render_pcm_for_spans(
 
     let workers = Arc::new(Semaphore::new(crate::effective_render_threads()));
     let separation_available = Arc::new(AtomicBool::new(true));
+    let shared_envelope = Arc::new(envelope.to_vec());
     let mut rendered: Vec<Option<(Vec<f32>, u64, u64, u64)>> = vec![None; tasks.len()];
     let mut set = JoinSet::new();
 
@@ -771,6 +992,7 @@ async fn render_pcm_for_spans(
         let separation_available = Arc::clone(&separation_available);
         let job_dir = job_dir.to_owned();
         let options = options.clone();
+        let task_envelope = Arc::clone(&shared_envelope);
         set.spawn(async move {
             let _permit = workers
                 .acquire_owned()
@@ -784,16 +1006,19 @@ async fn render_pcm_for_spans(
                     task.ducking_db,
                     task.lead_ms,
                     0,
+                    task.timeline_start_frames,
+                    Arc::clone(&task_envelope),
                     &job_dir,
                     &task.piece_dir,
                     &options,
+                    dsp,
                 )
                 .await
                 {
                     Ok(pcm) => Some(pcm),
                     Err(error) => {
                         tracing::warn!(%error, donor = %task.clip.path.display(), "Using donor audio because vocal separation is unavailable");
-                        separation_available.store(false, Ordering::Relaxed);
+                        if !dsp.cached_stems_only { separation_available.store(false, Ordering::Relaxed); }
                         None
                     }
                 }
@@ -802,7 +1027,19 @@ async fn render_pcm_for_spans(
             };
             let samples = match samples {
                 Some(pcm) => pcm,
-                None => extract_pcm(&task.clip.as_clip(), Some(&job_dir), &options).await?,
+                None => {
+                    let mut extracted =
+                        extract_pcm(&task.clip.as_clip(), Some(&job_dir), &options).await?;
+                    dsp.leveling.apply(&mut extracted, &task.piece_dir, "clip", &options, dsp.two_pass).await?;
+                    if task.is_gap {
+                        apply_jp_envelope_to_samples(
+                            &mut extracted,
+                            task.timeline_start_frames,
+                            &task_envelope,
+                        );
+                    }
+                    extracted
+                }
             };
             Ok::<_, CalibrationError>((
                 task.index,
@@ -811,7 +1048,7 @@ async fn render_pcm_for_spans(
                 task.left,
                 task.right,
             ))
-        });
+        }.in_current_span());
     }
 
     while let Some(result) = set.join_next().await {
@@ -871,7 +1108,7 @@ async fn render_pcm_for_spans(
     let (tx, rx) = tokio::sync::oneshot::channel();
     pool.spawn(move || {
         let res = (|| -> io::Result<()> {
-            let mut joined = BufWriter::new(File::create(&pcm_path_owned)?);
+            let mut joined = BufWriter::with_capacity(1024 * 1024, File::create(&pcm_path_owned)?);
             let mut tail = Vec::new();
             for item in rendered.into_iter().flatten() {
                 let (samples, frames, left, right) = item;
@@ -1076,7 +1313,7 @@ fn apply_gain_and_limit(samples: &mut [f32], gain_db: f64) {
     }
 }
 
-fn tempo_cache_path(job_dir: &Path, clip: &Clip<'_>) -> Option<PathBuf> {
+fn tempo_cache_path(job_dir: &Path, clip: &Clip<'_>, variant: Option<&str>) -> Option<PathBuf> {
     let meta = std::fs::metadata(clip.path).ok()?;
     let canonical = std::fs::canonicalize(clip.path).ok()?;
     let mut hasher = DefaultHasher::new();
@@ -1092,6 +1329,9 @@ fn tempo_cache_path(job_dir: &Path, clip: &Clip<'_>) -> Option<PathBuf> {
         .hash(&mut hasher);
     if clip.preview_micro_tempo {
         "preview-micro-tempo-atempo".hash(&mut hasher);
+    }
+    if let Some(variant) = variant {
+        variant.hash(&mut hasher);
     }
     Some(
         job_dir
@@ -1130,19 +1370,33 @@ async fn extract_pcm(
         return Ok(out);
     }
 
-    let cache_file = job_dir.and_then(|dir| tempo_cache_path(dir, clip));
-    if let Some(ref cached) = cache_file
-        && let Ok(meta) = fs::metadata(cached).await
-        && meta.len() == clip.frames * FRAME_BYTES
-        && let Ok(bytes) = fs::read(cached).await
-    {
-        let mut samples = bytes_to_f32(&bytes);
-        if samples.len() == expected_samples {
-            apply_gain_and_limit(&mut samples, clip.gain_db);
-            return Ok(samples);
-        }
+    let cache_file = job_dir.and_then(|dir| tempo_cache_path(dir, clip, None));
+    if let Some(samples) = read_tempo_cache(cache_file.as_deref(), clip).await {
+        return Ok(samples);
     }
+    render_tempo_pcm(clip, cache_file.as_deref(), options).await
+}
 
+async fn read_tempo_cache(cache_file: Option<&Path>, clip: &Clip<'_>) -> Option<Vec<f32>> {
+    let path = cache_file?;
+    let expected = clip.frames * FRAME_BYTES;
+    if fs::metadata(path).await.ok()?.len() != expected {
+        return None;
+    }
+    let bytes = fs::read(path).await.ok()?;
+    if bytes.len() as u64 != expected {
+        return None;
+    }
+    let mut samples = bytes_to_f32(&bytes);
+    apply_gain_and_limit(&mut samples, clip.gain_db);
+    Some(samples)
+}
+
+async fn render_tempo_pcm(
+    clip: &Clip<'_>,
+    cache_file: Option<&Path>,
+    options: &CalibrationOptions,
+) -> Result<Vec<f32>, CalibrationError> {
     let start = clip.start_ms / 1000.0;
     let duration = clip.frames as f64 / 48_000.0;
     // On a short, trimmed stereo window near unity, Rubber Band can turn a
@@ -1195,13 +1449,7 @@ async fn extract_pcm(
 }
 
 fn bytes_to_f32(bytes: &[u8]) -> Vec<f32> {
-    bytes
-        .chunks_exact(4)
-        .map(|chunk| {
-            let s = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-            if s.is_finite() { s } else { 0.0 }
-        })
-        .collect()
+    media::bytes_to_f32_sanitized(bytes)
 }
 
 fn audio_input(path: &Path, stream: u32, start: f64, options: &CalibrationOptions) -> Command {
@@ -1257,6 +1505,7 @@ fn join_piece_samples(
         ));
     }
     let head = &samples[..head_len];
+    let mut buf = Vec::with_capacity(64 * 1024);
     for frame_idx in 0..head_frames as usize {
         let phase = (frame_idx as f32 + 0.5) / head_frames as f32;
         let gain = 0.5 - 0.5 * (std::f32::consts::PI * phase).cos();
@@ -1266,11 +1515,36 @@ fn join_piece_samples(
                 Some(&prev) => prev * (1.0 - gain) + head[idx] * gain,
                 None => head[idx],
             };
-            output.write_all(&blended.to_le_bytes())?;
+            buf.extend_from_slice(&blended.to_le_bytes());
+            if buf.len() >= 64 * 1024 {
+                output.write_all(&buf)?;
+                buf.clear();
+            }
         }
     }
-    for &sample in &samples[head_len..head_len + middle_len] {
-        output.write_all(&sample.to_le_bytes())?;
+    if !buf.is_empty() {
+        output.write_all(&buf)?;
+        buf.clear();
+    }
+    let middle = &samples[head_len..head_len + middle_len];
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: `middle` is &[f32]; reading its raw bytes on little-endian avoids per-sample calls.
+        let raw = unsafe { std::slice::from_raw_parts(middle.as_ptr() as *const u8, middle.len() * 4) };
+        output.write_all(raw)?;
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        for &sample in middle {
+            buf.extend_from_slice(&sample.to_le_bytes());
+            if buf.len() >= 64 * 1024 {
+                output.write_all(&buf)?;
+                buf.clear();
+            }
+        }
+        if !buf.is_empty() {
+            output.write_all(&buf)?;
+        }
     }
     tail.clear();
     tail.extend_from_slice(&samples[head_len + middle_len..head_len + middle_len + tail_len]);

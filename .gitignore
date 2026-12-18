@@ -51,12 +51,16 @@ dist-ssr/
 *.sqlite
 *.sqlite3
 
-# Neural Models & Weights
+# Neural Models & Weights & Staged Installer Runtimes
 *.onnx
 *.bin
 *.ggml
 *.pt
 *.safetensors
+/apps/desktop/src-tauri/resources/
+/models/ffmpeg/
+/models/mpv/
+/models/onnxruntime-*/
 
 # Environment & Secrets
 .env

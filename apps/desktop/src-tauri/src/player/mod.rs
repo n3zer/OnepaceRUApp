@@ -196,6 +196,9 @@ impl Player {
         window.on_window_event(move |event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
+                if owner.emit_to(LABEL, "player-close-requested", false).is_ok() {
+                    return;
+                }
                 let player = player.clone();
                 let owner = owner.clone();
                 tauri::async_runtime::spawn(async move {
@@ -432,13 +435,11 @@ impl Player {
         }
         let _ = tauri::async_runtime::spawn_blocking(move || drop(old_session)).await;
         if let Some(path) = settings_path {
-            let mut app_settings = fs::read(&path)
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<core_types::AppSettings>(&bytes).ok())
-                .unwrap_or_default()
-                .normalized();
-            app_settings.libmpv_path = normalized.map(|p| p.to_string_lossy().into_owned());
-            crate::settings::write_settings_file(&path, &app_settings)?;
+            let mut ext_settings =
+                audio_engine::donor_resolver::load_extended_settings(&path).unwrap_or_default();
+            ext_settings.core.libmpv_path = normalized.map(|p| p.to_string_lossy().into_owned());
+            ext_settings.core = ext_settings.core.normalized();
+            crate::settings::write_settings_file(&path, &ext_settings)?;
         }
         Ok(status)
     }
@@ -550,6 +551,33 @@ pub(super) async fn set_libmpv_path(
 #[tauri::command]
 pub(super) async fn browse_libmpv_path(window: WebviewWindow) -> BridgeResult<Option<String>> {
     bridge(tokio::task::spawn_blocking(move || browse_dll_file(&window)).await.unwrap_or_else(|error| Err(anyhow::anyhow!("File picker task failed: {error}"))))
+}
+
+#[tauri::command]
+pub(super) async fn close_player(
+    window: WebviewWindow,
+    player: State<'_, Player>,
+    close_app: Option<bool>,
+) -> BridgeResult<()> {
+    bridge(
+        async {
+            require_player(&window)?;
+            let _operation = player.lifecycle.lock().await;
+            let session = player.lock().ok().and_then(|mut data| {
+                data.surface = None;
+                data.session.take()
+            });
+            let _ = tauri::async_runtime::spawn_blocking(move || drop(session)).await;
+            if close_app.unwrap_or(false)
+                && let Some(main) = window.app_handle().get_webview_window("main")
+            {
+                let _ = main.destroy();
+            }
+            let _ = window.destroy();
+            Ok(())
+        }
+        .await,
+    )
 }
 
 #[tauri::command]
@@ -944,6 +972,7 @@ impl Session {
 
     fn speed(&mut self, value: f64) -> Result<()> {
         ensure!(value.is_finite(), "Invalid playback speed");
+        self.mpv.set("audio-pitch-correction", "yes")?;
         self.mpv.set(
             "speed",
             &format!("{:.2}", value.clamp(MIN_SPEED, MAX_SPEED)),

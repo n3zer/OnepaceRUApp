@@ -30,7 +30,16 @@ Download → Ingest → Match → Calibrate → BuildAudio → Audit → Upload 
 
 ## Системные требования и установка
 
-### Базовые инструменты
+### Установка для конечных пользователей (Windows)
+
+Готовые релизы распространяются через GitHub Releases (см. `.github/workflows/release.yml`):
+
+1. **Установщик приложения (`OnePace Sync Setup *.exe` / `.msi`)** — включает десктопный интерфейс, `onepace-cli.exe`, статические `ffmpeg.exe` / `ffprobe.exe`, `libmpv-2.dll`, а также `onnxruntime.dll` и `DirectML.dll` (установка в один клик с ярлыками в Пуск/Рабочий стол и поддержкой обновлений).
+2. **Портативный CLI-архив (`onepace-cli-windows-x64.zip`)** — автономный архив с `onepace-cli.exe` и всеми runtime-библиотеками.
+
+При запуске установленного приложения в `Program Files` все изменяемые данные (`onepace.db`, `settings.json`, `jobs/`, `models/`, `output/`, `cache/`) автоматически хранятся в `%LOCALAPPDATA%\OnePaceSync\`. При первом запуске десктоп-приложение проверяет наличие весов Whisper (`ggml-base-q5_1.bin`) и MDX-Net (`Kim_Vocal_2.weights-fp16-v1.onnx`) и при необходимости запускает диалог загрузки с индикатором прогресса.
+
+### Базовые инструменты для сборки из исходников
 
 | Компонент | Назначение |
 |---|---|
@@ -56,15 +65,19 @@ node scripts/bootstrap-and-build.mjs build -p onepace-cli
 node scripts/bootstrap-and-build.mjs check
 node scripts/bootstrap-and-build.mjs test
 
-# Только подготовка окружения (DLL и Vulkan SDK), без сборки
+# Только подготовка окружения (DLL, FFmpeg/FFprobe и Vulkan SDK), без сборки
 node scripts/bootstrap-and-build.mjs --prepare
+
+# Полная релизная сборка Windows (CLI + стейджинг утилит + NSIS .exe и .msi)
+node scripts/bootstrap-and-build.mjs --bundle
 ```
 
 Что делает bootstrap автоматически:
 
-- **libmpv**: при `--prepare` скачивает `libmpv-2.dll` (архив `shinchiro/mpv-winbuild-cmake`, release `20261210`, проверка SHA-256) в `models/mpv/`. Уже существующий файл или `ONEPACE_LIBMPV_PATH` не перезаписываются.
-- **ONNX Runtime / DirectML**: для `AMD64` скачивает `DirectML.dll` 1.15.4 и `onnxruntime.dll` 1.24.2 (пакеты NuGet Microsoft, с проверкой SHA-256) в `models/onnxruntime-1.24.2-x86_64/`.
-- **Vulkan SDK**: ищет `VULKAN_SDK` и `C:\VulkanSDK\*` (Linux — системный `glslc`/`libvulkan-dev`, при наличии `apt-get` ставит пакеты). Если SDK не найден, пытается установить `KhronosGroup.VulkanSDK` через `winget`.
+- **FFmpeg / FFprobe**: скачивает статическую сборку Windows x64 essentials (`ffmpeg-release-essentials.zip`) в `models/ffmpeg/` и копирует `ffmpeg.exe`, `ffprobe.exe` в `apps/desktop/src-tauri/resources/` (рантайм и CLI сначала ищут их рядом с `.exe` / в `resources/`, затем в `PATH`).
+- **libmpv**: при `--prepare` скачивает `libmpv-2.dll` (архив `shinchiro/mpv-winbuild-cmake`, release `20261210`, проверка SHA-256) в `models/mpv/` и раскладывает в `resources/`. Уже существующий файл или `ONEPACE_LIBMPV_PATH` не перезаписываются.
+- **ONNX Runtime / DirectML**: для `AMD64` скачивает `DirectML.dll` 1.15.4 и `onnxruntime.dll` 1.24.2 (пакеты NuGet Microsoft, с проверкой SHA-256) в `models/onnxruntime-1.24.2-x86_64/` и стейджинг `resources/`.
+- **Vulkan SDK**: ищет `VULKAN_SDK` и `C:\VulkanSDK\*` (Linux — системный `glslc`/`libvulkan-dev`, при наличии `apt-get` ставит пакеты). Если SDK не найден (вне CI), пытается установить `KhronosGroup.VulkanSDK` через `winget`.
 - **Автоматический CPU-fallback**: при отсутствии GPU-зависимостей или SDK сборка идёт без `--features vulkan`, а DirectML-файлы просто не используются — ONNX Runtime откатится на CPU. Если сборка с Vulkan не удалась, для `build` выполняется повторная попытка без Vulkan.
 - **`ONEPACE_CPU_ONLY=1`** полностью отключает установку/использование DirectML и Vulkan.
 
@@ -77,8 +90,9 @@ npm ci
 # Режим разработки (Vite на 127.0.0.1:1420 + Tauri)
 npm run tauri -- dev
 
-# Сборка приложения
+# Сборка приложения и установщиков Windows (.exe / .msi)
 npm run tauri -- build
+npm run release:win
 ```
 
 Tauri-хуки (`beforeDevCommand` / `beforeBuildCommand`) сами вызывают `node ../../scripts/bootstrap-and-build.mjs --prepare`, поэтому `libmpv-2.dll` и ONNX/DirectML подтягиваются до запуска. Cargo-раннер `scripts/tauri-cargo(.cmd)` также проксирует сборку через bootstrap.
@@ -108,15 +122,17 @@ Tauri-хуки (`beforeDevCommand` / `beforeBuildCommand`) сами вызыва
 | `run-job` | Очередь: `enqueue`, `status`, `pause`, `resume`, `cancel`, `reprioritize` |
 | `batch-arc` | Пакетная обработка локальной арки из папок One Pace и доноров |
 | `fetch-onepace` | Скачивание релизов One Pace для арки через встроенный фетчер |
+| `export-completed` (`sync-output`) | Заполнение `output/<Arc Name>/` жёсткими ссылками (или копиями между дисками) для уже завершённых задач в `onepace.db` |
 
 Особенности:
 
 - **Состояние задач в SQLite** — `onepace.db` (очередь, батчи, каталог эпизодов, вердикты QA).
 - **Resume / Retry** — `run-job --job-id <id> resume`, повторный запуск, `batch-arc --reverify` для перепроверки уже одобренных эпизодов.
 - **QA-скоринг** — автоматический вердикт `AutoApprove` при нуле критичных рискованных склеек и достаточном скоре (`auto_approve_min_score`, по умолчанию 85), иначе `NeedsReview`.
-- **Двойной экспорт** — `final.mkv` (полное качество) и `telegram.mp4` (облегчённая версия, флаг `generate_telegram_mp4`).
+- **Двойной экспорт и человекочитаемая папка `output/`** — в `jobs/<job-id>/` сохраняются `final.mkv` и `telegram.mp4` (флаг `generate_telegram_mp4`), а в `output/<Arc Name>/<Arc Name> - EP <02d>.mkv` / `.mp4` автоматически создаются жёсткие ссылки (`hard_link` на одном диске без дублирования места, `copy` между дисками) при `AutoApprove` и пересборках из редактора.
+- **Быстрый доступ к папкам** — в списке задач доступна кнопка `Open Output Folder` в шапке очереди и иконка папки проекта (`Open project folder`) в столбце `ACTIONS` для открытия `jobs/<job-id>/` в проводнике.
 - **Автоочистка кэша** — `auto_clean_cache_on_approve` и копирование `final.mkv` в `export_library_dir` при автоматическом одобрении.
-- **Настройки** — `settings.json` (`AppSettings`: пути к FFmpeg/FFprobe, каталоги, устройство инференса, поток рендера, `default_ducking_db`, `enable_self_healing`, `max_auto_stretch`, `max_l_cut_ms`, `preferred_studios` и др.).
+- **Настройки** — `settings.json` (`AppSettings`: `output_dir`, пути к FFmpeg/FFprobe, каталоги, устройство инференса, поток рендера, `default_ducking_db`, `enable_self_healing`, `max_auto_stretch`, `max_l_cut_ms`, `preferred_studios` и др.).
 
 Артефакты задачи лежат в `jobs/<job-id>/`: `manifest.json`, `edl.json`, `edl_safe_cut.json`, `offset_qa.json`, `safe_cut_qa.json`, `ingest_qa.json`, `matcher_qa.json`, `report.json`, `final.mkv`, `telegram.mp4`, `qa_reel.mp4`, `match_plot.png`, `cuts_contact_sheet.jpg`, `waveform_peaks.json`, `debug.log`.
 
@@ -135,6 +151,7 @@ Tauri-хуки (`beforeDevCommand` / `beforeBuildCommand`) сами вызыва
   - `Isolate Voice` (MDX-Net `Kim_Vocal_2`);
   - `Ducking` (−30…0 dB, по умолчанию −11 dB);
   - `JP Fallback` (преобразование сегмента в Gap) и L-cut хвосты.
+- **Кривая автоматизации громкости JP (`JP Env`)** — интерактивная дорожка с keyframe-узлами (`0%`–`100%`), подсветкой областей `JP Fallback`, плавной по-сэмпловой интерполяцией без щелчков в live-предпросмотре и при полной сборке, кнопками `Mute` / `Reset` и полной поддержкой `Undo`/`Redo`.
 - **Инкрементальный QA-аудит** изменённых склеек.
 - **Быстрая пересборка и экспорт** — `Save & Rebuild MKV` и `Save, Rebuild & Approve` выполняют быстрый stream-copy видео (`-c:v copy`) с готовой RU-дорожкой и выносят сборку `telegram.mp4` в фоновый неблокирующий экспорт (`TG Sync / Mux`) после завершения аудита.
 - **Защита от потери правок** — диалог подтверждения при закрытии редактора или окна плеера с несохранёнными изменениями.
@@ -172,6 +189,9 @@ Tauri-хуки (`beforeDevCommand` / `beforeBuildCommand`) сами вызыва
 | `Ctrl` + перетаскивание края | Speed stretch (изменение `Tempo` сегмента) |
 | Перетаскивание клипа | Перемещение, в т.ч. между дорожками `RU Main` и `RU Overlap` |
 | Перетаскивание fade-хэндлов | Изменить `Fade In` / `Fade Out` |
+| Клик по кривой / двойной клик в `JP Env` | Добавить точку автоматизации громкости JP |
+| Перетаскивание точки в `JP Env` | Изменить время (в пределах соседей) и уровень (`0%`–`100%`) |
+| ПКМ / `Alt`+клик / `Delete` на точке `JP Env` | Удалить точку автоматизации громкости JP |
 | Двойной клик по клипу | Редактировать текст фразы; `Enter` — сохранить, `Esc` — отмена |
 
 > На macOS модификатор `Ctrl` также работает как `Cmd` (`metaKey`).
@@ -262,7 +282,12 @@ target/release/onepace-cli batch-arc \
   --settings settings.json
 ```
 
-### Скачивание релизов One Pace
+### Синхронизация выходной папки output/<Arc Name>/ для завершённых задач
+target/release/onepace-cli export-completed \
+  --database onepace.db \
+  --settings settings.json
+
+# Скачивание релизов One Pace
 
 ```bash
 target/release/onepace-cli fetch-onepace \

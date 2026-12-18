@@ -44,9 +44,71 @@ pub enum JobStatus {
     Failed,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Control point on the Japanese reference track volume automation curve.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct EnvelopePoint {
+    pub time_ms: u64,
+    pub gain: f32,
+}
+
+/// Clamps gains into `0.0..=1.0`, sorts points by `time_ms`, and deduplicates identical timestamps.
+pub fn normalize_jp_volume_envelope(points: &[EnvelopePoint]) -> Vec<EnvelopePoint> {
+    let mut sorted: Vec<EnvelopePoint> = points
+        .iter()
+        .map(|point| EnvelopePoint {
+            time_ms: point.time_ms,
+            gain: if point.gain.is_finite() {
+                point.gain.clamp(0.0, 1.0)
+            } else {
+                1.0
+            },
+        })
+        .collect();
+    sorted.sort_by_key(|point| point.time_ms);
+    let mut deduped: Vec<EnvelopePoint> = Vec::with_capacity(sorted.len());
+    for point in sorted {
+        if let Some(last) = deduped.last_mut()
+            && last.time_ms == point.time_ms
+        {
+            last.gain = point.gain;
+        } else {
+            deduped.push(point);
+        }
+    }
+    deduped
+}
+
+/// Evaluates the piecewise-linear gain in `0.0..=1.0` at a sub-millisecond timestamp.
+pub fn evaluate_envelope_gain(points: &[EnvelopePoint], time_ms: f64) -> f32 {
+    if points.is_empty() || !time_ms.is_finite() {
+        return 1.0;
+    }
+    let clamp_gain = |g: f32| if g.is_finite() { g.clamp(0.0, 1.0) } else { 1.0 };
+    if points.len() == 1 || time_ms <= points[0].time_ms as f64 {
+        return clamp_gain(points[0].gain);
+    }
+    let last = &points[points.len() - 1];
+    if time_ms >= last.time_ms as f64 {
+        return clamp_gain(last.gain);
+    }
+    let idx = points.partition_point(|point| (point.time_ms as f64) <= time_ms);
+    let left = &points[idx.saturating_sub(1)];
+    let right = &points[idx];
+    let span = right.time_ms.saturating_sub(left.time_ms) as f64;
+    if span <= 0.0 {
+        return clamp_gain(right.gain);
+    }
+    let t = ((time_ms - left.time_ms as f64) / span).clamp(0.0, 1.0);
+    let left_g = f64::from(clamp_gain(left.gain));
+    let right_g = f64::from(clamp_gain(right.gain));
+    (left_g + (right_g - left_g) * t).clamp(0.0, 1.0) as f32
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Edl {
     pub segments: Vec<EdlSegment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jp_volume_envelope: Vec<EnvelopePoint>,
 }
 
 impl Edl {
@@ -312,6 +374,7 @@ pub struct AppSettings {
     // Storage & Paths
     pub jobs_dir: String,
     pub cache_dir: String,
+    pub output_dir: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub export_library_dir: Option<String>,
     pub models_dir: String,
@@ -343,6 +406,7 @@ impl Default for AppSettings {
         Self {
             jobs_dir: "jobs".into(),
             cache_dir: "cache".into(),
+            output_dir: "output".into(),
             export_library_dir: None,
             models_dir: "models".into(),
             ffmpeg_path: String::new(),
@@ -385,6 +449,11 @@ impl AppSettings {
             "cache".into()
         } else {
             next.cache_dir.trim().to_owned()
+        };
+        next.output_dir = if next.output_dir.trim().is_empty() {
+            "output".into()
+        } else {
+            next.output_dir.trim().to_owned()
         };
         next.models_dir = if next.models_dir.trim().is_empty() {
             "models".into()

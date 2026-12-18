@@ -8,7 +8,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use core_types::{Edl, EdlSegmentKind, JobStatus, Manifest};
 use tracing::Instrument;
 use tracing_subscriber::{Layer, filter::LevelFilter, fmt, prelude::*};
@@ -41,6 +41,9 @@ enum Command {
     BatchArc(batch_arc::BatchArcArgs),
     /// Download One Pace releases for an arc range into a local folder via the built-in fetcher.
     FetchOnepace(batch_arc::FetchOnepaceArgs),
+    /// Populate human-readable output/<Arc Name>/ links/files from completed jobs in onepace.db.
+    #[command(visible_alias = "sync-output")]
+    ExportCompleted(batch_arc::ExportCompletedArgs),
 }
 
 #[derive(Args, Clone)]
@@ -132,6 +135,32 @@ struct BuildAudioArgs {
     /// Maximum duration of each FFmpeg or ffprobe invocation.
     #[arg(long, default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..))]
     watchdog_secs: u64,
+    /// Audio loudness leveling preset.
+    #[arg(long, value_enum, default_value_t = LevelingArg::Off)]
+    leveling: LevelingArg,
+    /// Reuse existing final.mkv video stream and cached vocal stems (like timeline remix).
+    #[arg(long)]
+    timeline: bool,
+    /// Skip generating telegram.mp4 during archival build.
+    #[arg(long)]
+    no_telegram: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum LevelingArg {
+    Off,
+    Gentle,
+    Strong,
+}
+
+impl From<LevelingArg> for audio_engine::assembly::Leveling {
+    fn from(value: LevelingArg) -> Self {
+        match value {
+            LevelingArg::Off => Self::Off,
+            LevelingArg::Gentle => Self::Gentle,
+            LevelingArg::Strong => Self::Strong,
+        }
+    }
 }
 
 #[derive(Args)]
@@ -158,9 +187,16 @@ struct AuditArgs {
     watchdog_secs: u64,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    Cli::parse().command.run().await
+fn main() -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(4 * 1024 * 1024)
+        .build()?;
+    runtime.block_on(async {
+        tokio::spawn(async { Cli::parse().command.run().await })
+            .await
+            .map_err(anyhow::Error::from)?
+    })
 }
 
 impl Command {
@@ -169,6 +205,7 @@ impl Command {
             Self::RunJob(args) => return run_job::run(args).await,
             Self::BatchArc(args) => return batch_arc::run(args).await,
             Self::FetchOnepace(args) => return batch_arc::fetch_onepace(args).await,
+            Self::ExportCompleted(args) => return batch_arc::export_completed(args).await,
             command => command,
         };
         let (args, stage) = match &command {
@@ -177,7 +214,10 @@ impl Command {
             Self::Calibrate(args) => (&args.job, "calibrate"),
             Self::BuildAudio(args) => (&args.job, "build-audio"),
             Self::Audit(args) => (&args.job, "audit"),
-            Self::RunJob(_) | Self::BatchArc(_) | Self::FetchOnepace(_) => {
+            Self::RunJob(_)
+            | Self::BatchArc(_)
+            | Self::FetchOnepace(_)
+            | Self::ExportCompleted(_) => {
                 unreachable!("handled above")
             }
         };
@@ -190,7 +230,10 @@ impl Command {
                 Self::Calibrate(args) => Box::pin(calibrate(args)).await?,
                 Self::BuildAudio(args) => Box::pin(build_audio(args)).await?,
                 Self::Audit(args) => Box::pin(audit(args)).await?,
-                Self::RunJob(_) | Self::BatchArc(_) | Self::FetchOnepace(_) => {
+                Self::RunJob(_)
+                | Self::BatchArc(_)
+                | Self::FetchOnepace(_)
+                | Self::ExportCompleted(_) => {
                     unreachable!("handled above")
                 }
             }
@@ -539,7 +582,7 @@ fn read_optional_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Opt
 async fn build_audio(args: BuildAudioArgs) -> Result<()> {
     use audio_engine::{
         DonorStreams, OFFSET_QA_FILE,
-        assembly::{AssemblyOptions, assemble},
+        assembly::{AssemblyOptions, Leveling, assemble, assemble_leveled, assemble_timeline},
         safe_cut::SAFE_CUT_EDL_FILE,
     };
 
@@ -582,7 +625,7 @@ async fn build_audio(args: BuildAudioArgs) -> Result<()> {
     let ingest = read_optional_json(
         &artifact("ingest_qa").unwrap_or_else(|| directory.join(matcher::INGEST_QA_FILE)),
     )?;
-    let options = AssemblyOptions {
+    let mut options = AssemblyOptions {
         media: audio_options(
             &edl,
             &reference,
@@ -596,7 +639,17 @@ async fn build_audio(args: BuildAudioArgs) -> Result<()> {
         ),
         ..Default::default()
     };
-    let output = assemble(&edl, &reference, offset.as_ref(), &directory, &options).await?;
+    if args.no_telegram {
+        options.generate_telegram_mp4 = false;
+    }
+    let leveling = Leveling::from(args.leveling);
+    let output = if args.timeline {
+        assemble_timeline(&edl, &reference, offset.as_ref(), &directory, &options, leveling, true).await?
+    } else if leveling != Leveling::Off {
+        assemble_leveled(&edl, &reference, offset.as_ref(), &directory, &options, leveling).await?
+    } else {
+        assemble(&edl, &reference, offset.as_ref(), &directory, &options).await?
+    };
     if let Some(manifest) = &mut manifest {
         manifest.stage = "build-audio".into();
         manifest.updated_at = chrono::Utc::now();

@@ -1,0 +1,63 @@
+name: Release Windows Installer & CLI
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: apps/desktop/package-lock.json
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install LLVM / libclang for whisper-rs bindgen
+        shell: pwsh
+        run: |
+          if (!(Test-Path 'C:\Program Files\LLVM\bin\libclang.dll')) {
+            choco install llvm --no-progress -y
+          }
+          "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Install desktop dependencies
+        working-directory: apps/desktop
+        run: npm ci
+
+      - name: Build plug-and-play Windows bundle (CLI + NSIS + MSI)
+        shell: pwsh
+        run: |
+          node scripts/bootstrap-and-build.mjs --bundle
+
+      - name: Package standalone CLI archive
+        shell: pwsh
+        run: |
+          $pkgDir = "dist-release/onepace-cli-windows-x64"
+          New-Item -ItemType Directory -Force -Path $pkgDir | Out-Null
+          Copy-Item "apps/desktop/src-tauri/resources/*" -Destination $pkgDir -Force
+          Copy-Item "README.md" -Destination $pkgDir -Force
+          if (Test-Path "LICENSE.txt") { Copy-Item "LICENSE.txt" -Destination $pkgDir -Force }
+          Compress-Archive -Path "$pkgDir/*" -DestinationPath "dist-release/onepace-cli-windows-x64.zip" -Force
+
+      - name: Upload artifacts to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            apps/desktop/src-tauri/target/release/bundle/nsis/*.exe
+            apps/desktop/src-tauri/target/release/bundle/msi/*.msi
+            dist-release/onepace-cli-windows-x64.zip

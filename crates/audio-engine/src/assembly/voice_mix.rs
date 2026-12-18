@@ -2,15 +2,19 @@ use std::{
     fs::{self},
     hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use anyhow::{Result, ensure};
+use core_types::EnvelopePoint;
 
 use super::{
     CalibrationOptions, Clip, FRAMES_PER_MS, audio_input, extract_pcm, media,
+    read_tempo_cache, render_tempo_pcm, tempo_cache_path,
 };
 use crate::vocal_separation::{RATE, WAV_SPEC, separate_vocals_slice};
 
+const STEM_CACHE_VERSION: &str = "kim-vocal-2-v1";
 const TILE_MS: u64 = 8_000;
 const CONTEXT_MS: u64 = 1_000;
 const TILE_FADE_MS: u64 = 40;
@@ -25,9 +29,12 @@ pub(super) async fn render_pcm(
     ducking_db: f32,
     lead_ms: u64,
     tail_fade_ms: u64,
+    bed_timeline_frame: u64,
+    jp_envelope: Arc<Vec<EnvelopePoint>>,
     job: &Path,
     work: &Path,
     options: &CalibrationOptions,
+    dsp: super::RenderDsp,
 ) -> Result<Vec<f32>> {
     ensure!(
         donor.start_ms.is_finite() && (0.1..=100.0).contains(&donor.pace),
@@ -46,8 +53,8 @@ pub(super) async fn render_pcm(
         frames,
         ..*bed
     };
-    let (vocals, background) = tokio::try_join!(
-        extract_separated_pcm(&donor_clip, job, work, options),
+    let (mut vocals, mut background) = tokio::try_join!(
+        extract_separated_pcm(&donor_clip, job, work, options, dsp.cached_stems_only),
         async {
             extract_pcm(&bed_clip, Some(job), options)
                 .await
@@ -55,10 +62,17 @@ pub(super) async fn render_pcm(
         }
     )?;
 
+    tokio::try_join!(
+        dsp.leveling.apply(&mut vocals, work, "ru", options, dsp.two_pass),
+        dsp.leveling.apply(&mut background, work, "jp", options, dsp.two_pass),
+    )?;
+
     let tail_fade = (tail_fade_ms * FRAMES_PER_MS).min(donor.frames);
+    let bed_origin_frame = bed_timeline_frame.saturating_sub(lead_ms * FRAMES_PER_MS);
     let pool = crate::render_thread_pool()?;
     let (tx, rx) = tokio::sync::oneshot::channel();
     pool.spawn(move || {
+        super::apply_jp_envelope_to_samples(&mut background, bed_origin_frame, &jp_envelope);
         let _ = tx.send(mix_samples(
             &vocals,
             &background,
@@ -76,30 +90,41 @@ pub(super) async fn extract_separated_pcm(
     job: &Path,
     work: &Path,
     options: &CalibrationOptions,
+    cached_only: bool,
 ) -> Result<Vec<f32>> {
     ensure!(
         donor.start_ms.is_finite() && (0.1..=100.0).contains(&donor.pace),
         "Invalid vocal timing"
     );
+    let stretched = (donor.pace - 1.0).abs() > super::TEMPO_EPSILON;
+    let tempo_cache = if stretched {
+        tempo_cache_path(job, donor, Some(STEM_CACHE_VERSION))
+    } else {
+        None
+    };
+    if let Some(pcm) = read_tempo_cache(tempo_cache.as_deref(), donor).await {
+        tracing::debug!(path = ?tempo_cache, "Найден готовый вокальный стем с изменённым темпом");
+        return Ok(pcm);
+    }
     let duration_ms = donor.frames as f64 / FRAMES_PER_MS as f64;
     let source_end = donor.start_ms + (duration_ms + FILTER_TAIL_MS) * donor.pace;
     let (stem, stem_start) =
-        cached_range(donor, donor.start_ms, source_end, job, work, options).await?;
+        cached_range(donor, donor.start_ms, source_end, job, work, options, cached_only).await?;
     let rel_start_ms = (donor.start_ms - stem_start as f64).max(0.0);
-    if (donor.pace - 1.0).abs() <= super::TEMPO_EPSILON {
+    if !stretched {
         let frames = donor.frames as usize;
         let gain = 10.0_f32.powf(donor.gain_db as f32 / 20.0);
         tokio::task::spawn_blocking(move || resample_wav_slice(&stem, rel_start_ms, frames, gain))
             .await?
     } else {
-        Ok(extract_pcm(
+        Ok(render_tempo_pcm(
             &Clip {
                 path: &stem,
                 stream: 0,
                 start_ms: rel_start_ms,
                 ..*donor
             },
-            Some(job),
+            tempo_cache.as_deref(),
             options,
         )
         .await?)
@@ -114,24 +139,33 @@ fn resample_wav_slice(
 ) -> Result<Vec<f32>> {
     let mut reader = hound::WavReader::open(wav_path)?;
     ensure!(reader.spec() == WAV_SPEC, "Expected 44.1 kHz stereo float WAV");
-    let total_in_frames = (reader.duration() as usize).max(1);
-    let in_samples: Vec<f32> = reader.samples::<f32>().collect::<Result<Vec<_>, _>>()?;
+    let total_in_frames = reader.duration() as usize;
     let start_in_frame = start_ms * f64::from(RATE) / 1000.0;
     let step = f64::from(RATE) / 48_000.0;
     let mut out = vec![0.0_f32; out_frames * 2];
+    let first = start_in_frame.floor() as usize;
+    if out_frames == 0 || first >= total_in_frames {
+        return Ok(out);
+    }
+    let last = ((start_in_frame + (out_frames - 1) as f64 * step).floor() as usize + 1)
+        .min(total_in_frames - 1);
+    reader.seek(first as u32)?;
+    let in_samples = reader.samples::<f32>()
+        .take((last - first + 1) * 2)
+        .collect::<Result<Vec<_>, _>>()?;
     for frame in 0..out_frames {
         let pos = start_in_frame + frame as f64 * step;
-        if pos < 0.0 || pos >= total_in_frames as f64 {
-            continue;
+        if pos >= total_in_frames as f64 {
+            break;
         }
-        let i0 = (pos.floor() as usize).min(total_in_frames - 1);
-        let i1 = (i0 + 1).min(total_in_frames - 1);
-        let frac = (pos - i0 as f64) as f32;
+        let base = pos.floor() as usize;
+        let i0 = base - first;
+        let i1 = (base + 1).min(last) - first;
+        let frac = (pos - base as f64) as f32;
         for ch in 0..2 {
             let s0 = in_samples[i0 * 2 + ch];
             let s1 = in_samples[i1 * 2 + ch];
-            let sample = (s0 + (s1 - s0) * frac) * gain;
-            out[frame * 2 + ch] = super::soft_limit(sample);
+            out[frame * 2 + ch] = super::soft_limit((s0 + (s1 - s0) * frac) * gain);
         }
     }
     Ok(out)
@@ -144,6 +178,7 @@ async fn cached_range(
     job: &Path,
     work: &Path,
     options: &CalibrationOptions,
+    cached_only: bool,
 ) -> Result<(PathBuf, u64)> {
     let metadata = fs::metadata(donor.path)?;
     let mut key = DefaultHasher::new();
@@ -157,17 +192,17 @@ async fn cached_range(
     let donor_key = format!("{:016x}", key.finish());
     let cache = job
         .join("vocal-stems")
-        .join("kim-vocal-2-v1")
+        .join(STEM_CACHE_VERSION)
         .join(donor_key);
     let model_dir = resolve_model_dir(job);
-    if cfg!(test) && !model_dir.join("Kim_Vocal_2.weights-fp16-v1.onnx").is_file() {
-        anyhow::bail!("Kim Vocal 2 weights unavailable in unit test directory");
-    }
     let start = from_ms as u64 / TILE_MS * TILE_MS;
     let mut slices = Vec::new();
     for tile in (start..to_ms.ceil() as u64).step_by(TILE_MS as usize) {
         let directory = cache.join(format!("{tile}-{}", tile + TILE_MS));
-        slices.push(cached_tile(donor, tile, &directory, &model_dir, options).await?);
+        slices.push(cached_tile(donor, tile, &directory, &model_dir, options, cached_only).await?);
+    }
+    if let [stem] = slices.as_slice() {
+        return Ok((stem.clone(), start.saturating_sub(CONTEXT_MS)));
     }
     let joined = work.join("ru_vocals.wav");
     let path = joined.clone();
@@ -198,6 +233,14 @@ async fn cached_range(
 }
 
 fn resolve_model_dir(job: &Path) -> PathBuf {
+    let configured = crate::runtime_settings().models_dir;
+    let trimmed = configured.trim();
+    if !trimmed.is_empty() && trimmed != "models" {
+        let candidate = PathBuf::from(trimmed);
+        if candidate.is_absolute() || candidate.is_dir() {
+            return candidate;
+        }
+    }
     job.parent()
         .filter(|parent| parent.file_name().is_some_and(|name| name == "jobs"))
         .and_then(Path::parent)
@@ -211,6 +254,7 @@ async fn cached_tile(
     directory: &Path,
     model_dir: &Path,
     options: &CalibrationOptions,
+    cached_only: bool,
 ) -> Result<PathBuf> {
     let stem = directory.join("ru_vocals.wav");
     let start_ms = tile.saturating_sub(CONTEXT_MS);
@@ -218,12 +262,22 @@ async fn cached_tile(
     let frames = samples(end_ms - start_ms);
     // Coalesce cache misses across concurrent previews and builds in this process.
     static SEPARATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let lookup = std::time::Instant::now();
     if valid_tile(&stem, frames) {
+        tracing::debug!(path = %stem.display(), frames, elapsed_ms = lookup.elapsed().as_millis() as u64, "Найден готовый вокальный стем");
         return Ok(stem);
+    }
+    if cached_only {
+        tracing::info!(path = %stem.display(), frames, exists = stem.is_file(), elapsed_ms = lookup.elapsed().as_millis() as u64, "Промах кэша стемов, используется озвучка до выделения");
+        anyhow::bail!("Нет готового вокального стема: {}", stem.display());
     }
     let _separation = SEPARATION.lock().await;
     if valid_tile(&stem, frames) {
         return Ok(stem);
+    }
+    tracing::info!(path = %stem.display(), frames, exists = stem.is_file(), elapsed_ms = lookup.elapsed().as_millis() as u64, "Стем отсутствует или не соответствует формату");
+    if cfg!(test) && !model_dir.join("Kim_Vocal_2.weights-fp16-v1.onnx").is_file() {
+        anyhow::bail!("Kim Vocal 2 weights unavailable in unit test directory");
     }
     fs::create_dir_all(directory)?;
     let work = tempfile::tempdir_in(directory)?;
@@ -267,7 +321,10 @@ async fn cached_tile(
         })
         .await??
     } else {
+        tracing::info!(donor = %donor.path.display(), tile_start_ms = tile, "Vocal stem cache miss; running MDX-Net");
+        let started = std::time::Instant::now();
         let out = separate_vocals_slice(&input, model_dir).await?;
+        tracing::info!(tile_start_ms = tile, elapsed_ms = started.elapsed().as_millis() as u64, "MDX-Net tile completed");
         ensure!(
             valid_tile(&out, frames),
             "Separated vocals had an unexpected duration"
@@ -343,6 +400,45 @@ fn mix_samples(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cached_stem_is_reused_without_a_model_or_media_decode() {
+        let work = tempfile::tempdir().unwrap();
+        let path = work.path().join("donor.mka");
+        // A real media decoder would reject this file.
+        fs::write(&path, b"donor version").unwrap();
+        let metadata = fs::metadata(&path).unwrap();
+        let mut hash = DefaultHasher::new();
+        (path.canonicalize().unwrap(), 0_u32, metadata.len(), metadata.modified().unwrap())
+            .hash(&mut hash);
+        let directory = work.path().join("vocal-stems").join(STEM_CACHE_VERSION)
+            .join(format!("{:016x}/8000-16000", hash.finish()));
+        fs::create_dir_all(&directory).unwrap();
+        let mut writer = hound::WavWriter::create(directory.join("ru_vocals.wav"), WAV_SPEC).unwrap();
+        for frame in 0..samples(10_000) {
+            let sample = if frame >= samples(1_000) { 0.25_f32 } else { -0.25 };
+            writer.write_sample(sample).unwrap();
+            writer.write_sample(sample).unwrap();
+        }
+        writer.finalize().unwrap();
+        let donor = Clip {
+            path: &path,
+            stream: 0,
+            start_ms: 8_000.0,
+            pace: 1.0,
+            frames: FRAMES_PER_MS * 25,
+            gain_db: 0.0,
+            preview_micro_tempo: false,
+        };
+        let options = CalibrationOptions::default();
+        for mode in [super::super::Leveling::Off, super::super::Leveling::Gentle, super::super::Leveling::Strong] {
+            let mut pcm = extract_separated_pcm(&donor, work.path(), work.path(), &options, true)
+                .await.unwrap();
+            assert_eq!(pcm.len(), donor.frames as usize * 2);
+            assert!(pcm.iter().all(|sample| *sample == 0.25));
+            mode.apply(&mut pcm, work.path(), "ru", &options, false).await.unwrap();
+        }
+    }
 
     #[test]
     fn native_bed_ducks_smoothly_and_recovers_after_voice() {

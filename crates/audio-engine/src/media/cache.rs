@@ -80,6 +80,21 @@ pub fn tool_path(program: &Path) -> PathBuf {
     };
     #[cfg(not(windows))]
     let program = program.to_owned();
+    if let Ok(exe) = env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        for sub in ["", "bin", "resources", "resources/bin"] {
+            let candidate = if sub.is_empty() {
+                exe_dir.join(&program)
+            } else {
+                exe_dir.join(sub).join(&program)
+            };
+            if candidate.is_file() {
+                locations.insert(key, candidate.clone());
+                return candidate;
+            }
+        }
+    }
     if let Some(found) = key
         .1
         .iter()
@@ -195,7 +210,7 @@ impl<K: Eq, V> Cache<K, V> {
         result
     }
 
-    pub(super) fn ready(&self, key: &K) -> Option<Arc<V>> {
+    pub(crate) fn ready(&self, key: &K) -> Option<Arc<V>> {
         let mut entries = self
             .entries
             .lock()

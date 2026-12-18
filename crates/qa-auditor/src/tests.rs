@@ -38,6 +38,7 @@ fn generates_match_plot_from_mock_edl() {
                 0.62,
             ),
         ],
+        ..Default::default()
     };
     let path = generate_match_plot(&edl, dir.path()).unwrap();
     assert_eq!(path.file_name().unwrap(), MATCH_PLOT_FILE);
@@ -126,6 +127,7 @@ async fn contact_sheet_shows_both_sources_on_each_side_of_a_cut() {
             matched((3_000, 4_000), &earlier, (5_000, 6_000), 1.0),
             matched((4_000, 5_000), &later, (2_000, 3_000), 0.9),
         ],
+        ..Default::default()
     };
     let path =
         generate_cuts_contact_sheet(&edl, &one_pace, dir.path(), &ContactSheetOptions::default())

@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod batch_arc;
+mod donor_check;
 mod job_logs;
 mod log_tools;
 mod player;
@@ -21,13 +22,21 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use audio_engine::{
     OFFSET_QA_FILE,
-    assembly::{FINAL_MKV_FILE, TELEGRAM_MP4_FILE, latest_preview_slice, render_edl_preview_slice_details},
+    assembly::{
+        FINAL_MKV_FILE, TELEGRAM_MP4_FILE, latest_preview_slice,
+        render_edl_preview_slice_leveled,
+    },
+    donor_resolver::{
+        DonorResolver, DonorResolverConfig, DonorUrlProbeResult, MissingDonorInfo,
+        studio_slug, validate_media_ffprobe,
+    },
     safe_cut::{CutAssessment, RiskReason, SAFE_CUT_EDL_FILE, SAFE_CUT_QA_FILE, SafeCutReport},
 };
 use core_types::{
-    AudioOffsetReport, Edl, EdlSegment, EdlSegmentKind, EpisodeCatalogEntry, JobStatus, Manifest,
+    AudioOffsetReport, Edl, EdlSegment, EdlSegmentKind, EnvelopePoint, EpisodeCatalogEntry,
+    JobStatus, Manifest,
 };
-use fetcher::{EpisodeRegistry, RegistryError};
+use fetcher::{EpisodeRegistry, MediaCacheManager, RegistryError};
 use matcher::{INGEST_QA_FILE, IngestReport, matching::EDL_FILE};
 use pipeline::{
     Batch, BatchRequest, EpisodeSelection, PipelineError, PipelineManager, ProgressEvent,
@@ -129,16 +138,24 @@ struct JobView {
     playable: bool,
     reviewable: bool,
     telegram_ready: bool,
+    needs_donor: Option<MissingDonorInfo>,
 }
 
 impl JobView {
-    fn from_job(job: QueuedJob) -> Result<Self> {
+    fn from_job(root: &Path, mut job: QueuedJob) -> Result<Self> {
+        job.manifest_path = resolve_manifest_path(root, &job.manifest_path);
         let directory = job_dir(&job)?;
         let playable = directory.join(FINAL_MKV_FILE).is_file();
         let telegram_ready = directory.join(TELEGRAM_MP4_FILE).is_file();
         let report_path = directory.join(REPORT_FILE);
         let report: Option<AuditReport> = runner::read_json(&report_path).ok().flatten();
         let qa_score = report.as_ref().map(|report| u8::from(report.quality_score));
+        let manifest: Option<Manifest> = runner::read_json(&job.manifest_path).ok().flatten();
+        let needs_donor = manifest.as_ref().and_then(|m| {
+            m.metadata
+                .get("needs_donor")
+                .and_then(|v| serde_json::from_value::<MissingDonorInfo>(v.clone()).ok())
+        });
         let has_edl =
             directory.join(EDL_FILE).is_file() || directory.join(SAFE_CUT_EDL_FILE).is_file();
         Ok(Self {
@@ -147,6 +164,7 @@ impl JobView {
             playable,
             reviewable: report_path.is_file() || has_edl,
             telegram_ready,
+            needs_donor,
         })
     }
 }
@@ -155,12 +173,13 @@ impl JobView {
 async fn list_jobs(state: State<'_, Dashboard>) -> BridgeResult<Vec<JobView>> {
     bridge(
         async {
+            let root = state.root.clone();
             state
                 .pipeline
                 .jobs(&RunScope::All)
                 .await?
                 .into_iter()
-                .map(JobView::from_job)
+                .map(|job| JobView::from_job(&root, job))
                 .collect()
         }
         .await,
@@ -178,6 +197,7 @@ enum Selection {
 async fn queue_batch(
     selection: Selection,
     studio: String,
+    donor_url_template: Option<String>,
     state: State<'_, Dashboard>,
 ) -> BridgeResult<Batch> {
     bridge(
@@ -194,11 +214,404 @@ async fn queue_batch(
                     priority: 0,
                 })
                 .await?;
+            if let Some(tpl) = donor_url_template
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let jobs_root = state.settings.jobs_dir();
+                let now = chrono::Utc::now();
+                for job_id in &batch.job_ids {
+                    let dir = jobs_root.join(job_id);
+                    fs::create_dir_all(&dir)?;
+                    let manifest_path = dir.join("manifest.json");
+                    let mut manifest = runner::read_json::<Manifest>(&manifest_path)?
+                        .unwrap_or_else(|| Manifest {
+                            job_id: job_id.clone(),
+                            metadata: Default::default(),
+                            source_paths: Default::default(),
+                            stage: Stage::Download.name().into(),
+                            status: JobStatus::Pending,
+                            artifacts: Default::default(),
+                            created_at: now,
+                            updated_at: now,
+                        });
+                    manifest.metadata.insert(
+                        "donor_url_template".into(),
+                        serde_json::Value::String(tpl.to_owned()),
+                    );
+                    runner::persist_manifest(&dir, &manifest_path, &mut manifest)?;
+                }
+            }
             state.wake.notify_one();
             Ok(batch)
         }
         .await,
     )
+}
+
+#[tauri::command]
+async fn attach_local_donor(
+    app: tauri::AppHandle,
+    state: State<'_, Dashboard>,
+    job_id: String,
+    file_path: String,
+    episode_number: Option<u32>,
+) -> BridgeResult<donor_check::JobDonorsCheckResult> {
+    bridge(
+        async {
+            let trimmed = file_path.trim();
+            ensure!(!trimmed.is_empty(), "Укажите путь к файлу донора");
+            let src_path = PathBuf::from(trimmed);
+            ensure!(
+                src_path.is_file(),
+                "Файл донора не найден: {}",
+                src_path.display()
+            );
+
+            let ffprobe = settings::resolve_tool_executable("ffprobe");
+            let validation = validate_media_ffprobe(&ffprobe, &src_path)
+                .await
+                .map_err(|err| {
+                    anyhow::anyhow!(
+                        "Файл {} не прошёл проверку ffprobe (должен содержать видео/аудио и звук): {err:#}",
+                        src_path.display()
+                    )
+                })?;
+            ensure!(
+                validation.audio_streams > 0,
+                "В файле {} не найдена аудиодорожка",
+                src_path.display()
+            );
+
+            let job = find_job(&state, job_id.clone()).await?;
+            let dir = job_dir(&job)?.to_owned();
+            fs::create_dir_all(&dir)?;
+            let mut manifest = read_or_default_manifest(&dir, &job)?;
+
+            let missing_ep = match episode_number {
+                Some(ep) => ep,
+                None => missing_or_first_episode(&state, &job, Some(&manifest)).await?,
+            };
+            let donor_cache_dir = state.settings.donor_cache_dir();
+            let target_dir = donor_cache_dir.join(studio_slug(&job.studio));
+            fs::create_dir_all(&target_dir)?;
+            let ext = src_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .filter(|e| !e.is_empty())
+                .unwrap_or("mkv");
+            let cached_target = target_dir.join(format!("ep_{missing_ep:04}.{ext}"));
+
+            let stored_donor_path = if src_path == cached_target {
+                cached_target
+            } else {
+                let _ = fs::remove_file(&cached_target);
+                if fs::hard_link(&src_path, &cached_target).is_ok() {
+                    cached_target
+                } else {
+                    tokio::fs::copy(&src_path, &cached_target).await?;
+                    cached_target
+                }
+            };
+
+            let scope = app.asset_protocol_scope();
+            let _ = scope.allow_directory(&donor_cache_dir, true);
+            if let Some(parent) = src_path.parent() {
+                let _ = scope.allow_directory(parent, false);
+            }
+
+            finalize_donor_attachment(&app, &state, &job, &dir, &mut manifest, missing_ep, stored_donor_path).await
+        }
+        .await,
+    )
+}
+
+#[tauri::command]
+async fn probe_donor_url(
+    state: State<'_, Dashboard>,
+    url: String,
+    episode_number: Option<u32>,
+    studio: Option<String>,
+) -> BridgeResult<DonorUrlProbeResult> {
+    bridge(
+        async {
+            let ext_settings = state.settings.extended_snapshot();
+            let http_opts = ext_settings.http_options();
+            let resolver = DonorResolver::new(DonorResolverConfig {
+                ffmpeg: settings::resolve_tool_executable("ffmpeg"),
+                ffprobe: settings::resolve_tool_executable("ffprobe"),
+                ..DonorResolverConfig::default()
+            })?;
+            Ok(resolver
+                .probe_url(
+                    &url,
+                    episode_number.unwrap_or(1),
+                    studio.as_deref().unwrap_or(""),
+                    Some(&http_opts),
+                )
+                .await)
+        }
+        .await,
+    )
+}
+
+#[tauri::command]
+async fn attach_url_donor(
+    app: tauri::AppHandle,
+    state: State<'_, Dashboard>,
+    job_id: String,
+    url: String,
+    selected_stream_url: Option<String>,
+    selected_referer: Option<String>,
+    episode_number: Option<u32>,
+) -> BridgeResult<donor_check::JobDonorsCheckResult> {
+    bridge(
+        async {
+            let trimmed_url = url.trim().to_owned();
+            ensure!(
+                trimmed_url.starts_with("http://") || trimmed_url.starts_with("https://"),
+                "Укажите корректную HTTP/HTTPS-ссылку на видео, плейлист .m3u8 или страницу плеера"
+            );
+
+            let job = find_job(&state, job_id.clone()).await?;
+            let dir = job_dir(&job)?.to_owned();
+            fs::create_dir_all(&dir)?;
+            let mut manifest = read_or_default_manifest(&dir, &job)?;
+            manifest.metadata.insert("donor_attached_url".into(), true.into());
+
+            let ext_settings = state.settings.extended_snapshot();
+            let http_opts = ext_settings.http_options();
+            let donor_cache_dir = state.settings.donor_cache_dir();
+            fs::create_dir_all(&donor_cache_dir)?;
+
+            let resolver = DonorResolver::new(DonorResolverConfig {
+                ffmpeg: settings::resolve_tool_executable("ffmpeg"),
+                ffprobe: settings::resolve_tool_executable("ffprobe"),
+                stall_timeout: Duration::from_secs(180),
+                validate_ffprobe: true,
+                ..DonorResolverConfig::default()
+            })?;
+
+            let all_eps = runner::resolve_episode_numbers_from_repo(
+                &state.root,
+                &state.repository,
+                &job.episode_id,
+            )
+            .await
+            .unwrap_or_else(|_| vec![1]);
+
+            let is_template = trimmed_url.contains("{ep") || trimmed_url.contains("{episode");
+            let missing_ep = match episode_number {
+                Some(ep) => ep,
+                None => missing_or_first_episode(&state, &job, Some(&manifest)).await?,
+            };
+
+            if !is_template
+                && let Some(stream) = selected_stream_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+            {
+                let emit_app = app.clone();
+                let emit_job = job_id.clone();
+                let mut last_emit = std::time::Instant::now() - Duration::from_secs(2);
+                let resolved = resolver
+                    .download_explicit_stream(
+                        missing_ep,
+                        &job.studio,
+                        &donor_cache_dir,
+                        stream,
+                        selected_referer.as_deref().or(Some(trimmed_url.as_str())),
+                        Some(&http_opts),
+                        &mut |dl| {
+                            if last_emit.elapsed() >= Duration::from_millis(250)
+                                || dl.total_bytes.is_some_and(|t| dl.downloaded_bytes >= t)
+                            {
+                                last_emit = std::time::Instant::now();
+                                let _ = emit_app.emit_to(
+                                    "main",
+                                    "donor-recovery-progress",
+                                    serde_json::json!({
+                                        "job_id": emit_job,
+                                        "episode_number": missing_ep,
+                                        "downloaded_bytes": dl.downloaded_bytes,
+                                        "total_bytes": dl.total_bytes,
+                                    }),
+                                );
+                            }
+                        },
+                    )
+                    .await?;
+                return finalize_donor_attachment(
+                    &app,
+                    &state,
+                    &job,
+                    &dir,
+                    &mut manifest,
+                    missing_ep,
+                    resolved.path,
+                )
+                .await;
+            }
+
+            let targets: Vec<u32> = if is_template {
+                manifest.metadata.insert(
+                    "donor_url_template".into(),
+                    serde_json::Value::String(trimmed_url.clone()),
+                );
+                all_eps
+            } else {
+                vec![missing_ep]
+            };
+
+            let mut primary_path = None;
+            for target_ep in targets {
+                let emit_app = app.clone();
+                let emit_job = job_id.clone();
+                let mut last_emit = std::time::Instant::now() - Duration::from_secs(2);
+                let resolved = resolver
+                    .resolve_and_download_direct_url(
+                        target_ep,
+                        &job.studio,
+                        &donor_cache_dir,
+                        &trimmed_url,
+                        Some(&http_opts),
+                        &mut |dl| {
+                            if last_emit.elapsed() >= Duration::from_millis(250)
+                                || dl.total_bytes.is_some_and(|t| dl.downloaded_bytes >= t)
+                            {
+                                last_emit = std::time::Instant::now();
+                                let _ = emit_app.emit_to(
+                                    "main",
+                                    "donor-recovery-progress",
+                                    serde_json::json!({
+                                        "job_id": emit_job,
+                                        "episode_number": target_ep,
+                                        "downloaded_bytes": dl.downloaded_bytes,
+                                        "total_bytes": dl.total_bytes,
+                                    }),
+                                );
+                            }
+                        },
+                    )
+                    .await?;
+                if target_ep == missing_ep || primary_path.is_none() {
+                    primary_path = Some(resolved.path);
+                }
+            }
+
+            let primary_path = primary_path.context("Не удалось скачать донора по ссылке")?;
+            finalize_donor_attachment(&app, &state, &job, &dir, &mut manifest, missing_ep, primary_path).await
+        }
+        .await,
+    )
+}
+
+fn read_or_default_manifest(_dir: &Path, job: &QueuedJob) -> Result<Manifest> {
+    if let Some(m) = runner::read_json::<Manifest>(&job.manifest_path)? {
+        return Ok(m);
+    }
+    let now = chrono::Utc::now();
+    Ok(Manifest {
+        job_id: job.event.job_id.clone(),
+        metadata: Default::default(),
+        source_paths: Default::default(),
+        stage: job.event.stage.name().into(),
+        status: JobStatus::Pending,
+        artifacts: Default::default(),
+        created_at: now,
+        updated_at: now,
+    })
+}
+
+async fn missing_or_first_episode(
+    state: &Dashboard,
+    job: &QueuedJob,
+    manifest: Option<&Manifest>,
+) -> Result<u32> {
+    if let Some(ep) = manifest
+        .and_then(|m| m.metadata.get("needs_donor"))
+        .and_then(|v| v.get("episode_number"))
+        .and_then(|n| n.as_u64())
+        .and_then(|n| u32::try_from(n).ok())
+    {
+        return Ok(ep);
+    }
+    let eps = runner::resolve_episode_numbers_from_repo(
+        &state.root,
+        &state.repository,
+        &job.episode_id,
+    )
+    .await?;
+    eps.into_iter().next().context("Missing episode mapping")
+}
+
+async fn finalize_donor_attachment(
+    app: &tauri::AppHandle,
+    state: &Dashboard,
+    job: &QueuedJob,
+    dir: &Path,
+    manifest: &mut Manifest,
+    _attached_ep: u32,
+    donor_path: PathBuf,
+) -> Result<donor_check::JobDonorsCheckResult> {
+    let one_pace_path = resolve_preserved_one_pace(state, job, manifest).await;
+    manifest.source_paths.insert("donor".into(), donor_path);
+    manifest.metadata.remove("leased_donor_episodes");
+    if let Some(op) = &one_pace_path {
+        manifest.source_paths.insert("one_pace".into(), op.clone());
+    }
+    runner::persist_manifest(dir, &job.manifest_path, manifest)?;
+
+    let check = donor_check::check_job_donors_inner(state, job).await?;
+    if check.can_link_and_resume {
+        return donor_check::link_cached_donors_inner(Some(app), state, job).await;
+    }
+
+    if let Some(&next_missing) = check.missing_episodes.first() {
+        let missing_label = check
+            .missing_episodes
+            .iter()
+            .map(|ep| format!("EP {ep}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let updated_missing = MissingDonorInfo {
+            job_id: job.event.job_id.clone(),
+            episode_id: job.episode_id.clone(),
+            episode_number: next_missing,
+            studio: job.studio.clone(),
+            reason: format!("Не все доноры готовы ({missing_label})"),
+        };
+        if let Ok(val) = serde_json::to_value(&updated_missing) {
+            manifest.metadata.insert("needs_donor".into(), val);
+        }
+        runner::persist_manifest(dir, &job.manifest_path, manifest)?;
+    }
+
+    let _ = app.emit_to("main", "pipeline-refresh", ());
+    Ok(check)
+}
+
+async fn resolve_preserved_one_pace(
+    state: &Dashboard,
+    job: &QueuedJob,
+    manifest: &Manifest,
+) -> Option<PathBuf> {
+    if let Some(op) = manifest.source_paths.get("one_pace")
+        && op.is_file()
+    {
+        return Some(op.clone());
+    }
+    if let Ok(cache) = MediaCacheManager::open(&state.settings.cache_dir(), state.repository.clone()).await
+        && let Ok(job_sources) = cache.job_sources(&job.event.job_id).await
+    {
+        let candidate = job_sources.path().join("one_pace.mkv");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 #[tauri::command]
@@ -323,6 +736,7 @@ struct QaView {
     manual_global_offset_ms: i64,
     spans: Vec<TimelineSpan>,
     markers: Vec<TimelineMarker>,
+    reviewed_risks: BTreeSet<u64>,
     cuts: Vec<CutBoundaryView>,
     artifacts: QaArtifactsView,
     report: Option<AuditReport>,
@@ -356,6 +770,47 @@ struct EditableEdl {
     fixed_cut_indices: BTreeSet<usize>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     transcribed_phrases: bool,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    reviewed_risks: BTreeSet<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    audio_leveling: Option<audio_engine::assembly::Leveling>,
+}
+
+const TIMELINE_SAVE_KEY: &str = "timeline_save";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+enum TimelineSave {
+    ExistingAudio,
+    Mix,
+    Rebuild,
+}
+
+fn same_mix_layout(left: &[EdlSegment], right: &[EdlSegment]) -> bool {
+    left.len() == right.len() && left.iter().zip(right).all(|(left, right)| {
+        if left == right {
+            return true;
+        }
+        let mut left = left.clone();
+        left.text.clone_from(&right.text);
+        left.ducking_db = right.ducking_db;
+        left == *right
+    })
+}
+
+fn timeline_save_kind(edited: &Edl, rendered: &Edl) -> TimelineSave {
+    if !same_mix_layout(&edited.segments, &rendered.segments) {
+        return TimelineSave::Rebuild;
+    }
+    let unity = |points: &[EnvelopePoint]| points.iter().all(|point| point.gain == 1.0);
+    let same_envelope = edited.jp_volume_envelope == rendered.jp_volume_envelope
+        || (unity(&edited.jp_volume_envelope) && unity(&rendered.jp_volume_envelope));
+    if same_envelope && edited.segments.iter().zip(&rendered.segments)
+        .all(|(left, right)| left.ducking_db == right.ducking_db)
+    {
+        TimelineSave::ExistingAudio
+    } else {
+        TimelineSave::Mix
+    }
 }
 
 #[tauri::command]
@@ -377,10 +832,11 @@ async fn get_player_timeline_data(
     bridge(
         async {
             let progress = timeline::Progress::new(&app, &job_id, "load");
-            progress.emit(0, "Reading timeline", "CPU");
+            progress.emit(0, "Чтение таймлайна", "CPU");
             let job = find_job(&state, job_id.clone()).await?;
             let dir = job_dir(&job)?;
             let manifest: Option<Manifest> = runner::read_json(&job.manifest_path)?;
+            let started = std::time::Instant::now();
             let view = build_qa_view(&state, &player, job_id.clone()).await?;
             let edl = load_display_edl(dir, manifest.as_ref())?;
             let markers = timeline::merge_markers(
@@ -388,7 +844,7 @@ async fn get_player_timeline_data(
                 runner::read_json(&dir.join(SAFE_CUT_QA_FILE))?.as_ref(),
                 &view.cuts,
             );
-            let data = timeline::load_timeline_data_with_progress(
+            let mut data = job_logs::STAGE_LOG.scope(job_logs::JobLog::new(&job), timeline::load_timeline_data_with_progress(
                 job_id.clone(),
                 dir,
                 manifest.as_ref(),
@@ -396,9 +852,22 @@ async fn get_player_timeline_data(
                 view.duration_ms,
                 markers,
                 Some(&progress),
-            )
+            ))
             .await?;
-            progress.emit(100, "Timeline ready", "CPU");
+            let document: Option<EditableEdl> = runner::read_json(&raw_edl_path(dir, manifest.as_ref()))?;
+            data.reviewed_risks = view.reviewed_risks;
+            let rendered_leveling = manifest.as_ref().and_then(|item| item.metadata.get("rendered_audio_leveling"))
+                .and_then(|value| serde_json::from_value(value.clone()).ok());
+            data.audio_leveling = document.and_then(|doc| doc.audio_leveling)
+                .or(rendered_leveling)
+                .unwrap_or_else(|| if view.artifacts.final_mkv {
+                    audio_engine::assembly::Leveling::Off
+                } else {
+                    state.settings.extended_snapshot().audio_leveling
+                });
+            job_logs::JobLog::new(&job).write(job_logs::LogLevel::Info, job_logs::LogSource::Pipeline,
+                &format!("Загрузка QA и таймлайна: {} мс", started.elapsed().as_millis()));
+            progress.emit(100, "Таймлайн готов", "CPU");
             Ok(data)
         }
         .await,
@@ -452,7 +921,10 @@ async fn audit_timeline_cuts(
         let mut results = Vec::with_capacity(cuts.len());
         let fixed = BTreeSet::from([0]);
         for pair in cuts {
-            let mut edl = Edl { segments: normalize_edited_segments(Vec::from(pair)) };
+            let mut edl = Edl {
+                segments: normalize_edited_segments(Vec::from(pair)),
+                ..Default::default()
+            };
             validate_edl(&edl)?;
             edl.resolve_donors(dir);
             for segment in &edl.segments {
@@ -477,6 +949,8 @@ async fn preview_edl_edit(
     job_id: String,
     center_ms: u64,
     segments: Vec<EdlSegment>,
+    jp_volume_envelope: Option<Vec<EnvelopePoint>>,
+    audio_leveling: Option<audio_engine::assembly::Leveling>,
     app: tauri::AppHandle,
     state: State<'_, Dashboard>,
 ) -> BridgeResult<timeline::PreviewSliceView> {
@@ -486,25 +960,28 @@ async fn preview_edl_edit(
             let dir = job_dir(&job)?.canonicalize()?;
             let _render = state.preview_render.lock().await;
             let progress = timeline::Progress::new(&app, &job_id, "preview");
-            progress.emit(0, "Preparing edited audio", "CPU");
+            progress.emit(0, "Подготовка прослушивания", "CPU");
             let normalized = normalize_edited_segments(segments);
+            let normalized_envelope = jp_volume_envelope
+                .map(|points| core_types::normalize_jp_volume_envelope(&points));
             let preview_options = audio_engine::CalibrationOptions {
                 ffmpeg: settings::resolve_tool_executable("ffmpeg"),
                 ffprobe: settings::resolve_tool_executable("ffprobe"),
                 ..Default::default()
             };
-            let provider = audio_engine::vocal_separation::active_inference_provider();
             let isolates_voice = normalized.iter().any(|segment| {
                 segment.isolate_vocals
                     && segment.dst_start_ms < center_ms.saturating_add(4_000)
                     && segment.dst_end_ms > center_ms.saturating_sub(4_000)
             });
-            progress.emit(15, if isolates_voice { "Rendering and isolating voice" } else { "Rendering edited audio" }, if isolates_voice { &provider } else { "CPU" });
-            let slice = render_edl_preview_slice_details(
+            progress.emit(15, if isolates_voice { "Подготовка дорожки с выделением голоса" } else { "Сведение аудио" }, "CPU");
+            let slice = render_edl_preview_slice_leveled(
                 &dir,
                 center_ms,
                 8_000,
                 Some(normalized),
+                normalized_envelope,
+                audio_leveling.unwrap_or_default(),
                 &preview_options,
             )
                 .await
@@ -526,7 +1003,7 @@ async fn preview_edl_edit(
             };
             write_json_atomic(&dir, &dir.join("preview_timeline.json"), &payload)?;
             let provider = audio_engine::vocal_separation::active_inference_provider();
-            progress.emit(100, "Edited audio ready", if isolates_voice { &provider } else { "CPU" });
+            progress.emit(100, "Аудио готово", if isolates_voice { &provider } else { "CPU" });
             Ok(payload)
         }
         .await,
@@ -551,11 +1028,15 @@ async fn apply_edl_and_rebuild(
     job_id: String,
     segments: Vec<EdlSegment>,
     approve_after: bool,
+    jp_volume_envelope: Option<Vec<EnvelopePoint>>,
+    reviewed_risks: Option<BTreeSet<u64>>,
+    audio_leveling: Option<audio_engine::assembly::Leveling>,
     state: State<'_, Dashboard>,
     player: State<'_, player::Player>,
-) -> BridgeResult<QaView> {
+) -> BridgeResult<bool> {
     bridge(
         async {
+            let started = std::time::Instant::now();
             let _edit = state.qa_edit.lock().await;
             let job = find_job(&state, job_id.clone()).await?;
             ensure!(
@@ -563,65 +1044,105 @@ async fn apply_edl_and_rebuild(
                     job.event.queue_state,
                     QueueState::Finished | QueueState::Paused
                 ) && job.event.status != JobStatus::Running,
-                "Wait for the job to finish or pause before rebuilding audio"
+                "Дождитесь завершения текущей операции"
             );
             let dir = job_dir(&job)?;
-            let mut manifest: Option<Manifest> = runner::read_json(&job.manifest_path)?;
-            let raw_edl_path = raw_edl_path(dir, manifest.as_ref())
+            let original_manifest = fs::read(&job.manifest_path)?;
+            let mut manifest: Manifest = serde_json::from_slice(&original_manifest)?;
+            let raw_edl_path = raw_edl_path(dir, Some(&manifest))
                 .canonicalize()
-                .context("edl.json is unavailable")?;
-            ensure!(
-                raw_edl_path.starts_with(dir.canonicalize()?),
-                "Invalid editable EDL path"
-            );
-            let normalized = normalize_edited_segments(segments);
-            let edl = Edl {
-                segments: normalized,
-            };
-            validate_edl(&edl)?;
+                .context("Не найден edl.json")?;
+            ensure!(raw_edl_path.starts_with(dir.canonicalize()?), "Некорректный путь edl.json");
             let original = fs::read(&raw_edl_path)?;
-            let fixed_cut_indices: BTreeSet<usize> =
-                (0..edl.segments.len().saturating_sub(1)).collect();
+            let previous: EditableEdl = serde_json::from_slice(&original)?;
+            let mut edl = Edl {
+                segments: normalize_edited_segments(segments),
+                jp_volume_envelope: jp_volume_envelope.as_deref()
+                    .map(core_types::normalize_jp_volume_envelope)
+                    .unwrap_or_else(|| previous.edl.jp_volume_envelope.clone()),
+            };
+            edl.resolve_donors(dir);
+            validate_edl(&edl)?;
+
+            let mut plan = TimelineSave::Rebuild;
+            if dir.join(FINAL_MKV_FILE).is_file()
+                && let Some(mut rendered) = read_refined_edl(dir)?
+            {
+                rendered.resolve_donors(dir);
+                rendered.segments = normalize_edited_segments(rendered.segments);
+                rendered.jp_volume_envelope =
+                    core_types::normalize_jp_volume_envelope(&rendered.jp_volume_envelope);
+                plan = timeline_save_kind(&edl, &rendered);
+            }
+            let rendered_leveling = manifest.metadata.get("rendered_audio_leveling")
+                .and_then(|value| serde_json::from_value(value.clone()).ok())
+                .unwrap_or_default();
+            let audio_leveling = audio_leveling.or(previous.audio_leveling);
+            if dir.join(FINAL_MKV_FILE).is_file()
+                && !manifest.metadata.contains_key(TIMELINE_SAVE_KEY)
+                && let Some(displayed) = load_display_edl(dir, Some(&manifest))?
+            {
+                let display_plan = timeline_save_kind(&edl, &displayed);
+                if display_plan != TimelineSave::Rebuild { plan = display_plan; }
+            }
+            if plan == TimelineSave::ExistingAudio && audio_leveling.is_some_and(|mode| mode != rendered_leveling) {
+                plan = TimelineSave::Mix;
+            }
+            // Approval consumes the existing audit result for a metadata-only edit.
+            if approve_after && plan == TimelineSave::ExistingAudio && !dir.join(REPORT_FILE).is_file() {
+                plan = TimelineSave::Mix;
+            }
+            let fixed_cut_indices = (0..edl.segments.len().saturating_sub(1)).collect();
             let document = EditableEdl {
                 edl,
                 fixed_cut_indices,
-                transcribed_phrases: false,
+                transcribed_phrases: previous.transcribed_phrases && plan != TimelineSave::Rebuild,
+                reviewed_risks: reviewed_risks.unwrap_or(previous.reviewed_risks),
+                audio_leveling,
             };
             let updated = serde_json::to_vec_pretty(&document)?;
+            let log = job_logs::JobLog::new(&job);
 
-            let original_manifest = fs::read(&job.manifest_path).ok();
-            if let Some(ref mut current_manifest) = manifest {
-                if approve_after {
-                    current_manifest
-                        .metadata
-                        .insert("approve_after_rebuild".into(), serde_json::Value::Bool(true));
-                } else {
-                    current_manifest.metadata.remove("approve_after_rebuild");
-                }
-            }
-
-            player.suspend_for_rebuild(&job_id).await?;
-            let rebuild = async {
+            let persist_edl = || -> Result<()> {
+                let started = std::time::Instant::now();
                 write_atomic(dir, &raw_edl_path, &updated)?;
-                if let Some(ref current_manifest) = manifest {
-                    write_json_atomic(dir, &job.manifest_path, current_manifest)?;
-                }
-                if let Err(error) = trigger_audio_rebuild(&state, &job_id).await {
-                    write_atomic(dir, &raw_edl_path, &original)
-                        .context("Could not restore edl.json after scheduling failed")?;
-                    if let Some(prev_manifest) = &original_manifest {
-                        let _ = write_atomic(dir, &job.manifest_path, prev_manifest);
-                    }
-                    return Err(error);
-                }
+                log.write(job_logs::LogLevel::Info, job_logs::LogSource::Pipeline,
+                    &format!("Атомарная запись edl.json: {} мс", started.elapsed().as_millis()));
                 Ok(())
             };
+            if plan == TimelineSave::ExistingAudio && !approve_after {
+                persist_edl()?;
+                log.write(job_logs::LogLevel::Info, job_logs::LogSource::Pipeline,
+                    &format!("Правки сохранены без пересборки: {} мс", started.elapsed().as_millis()));
+                return Ok(false);
+            }
+
+            manifest.metadata.insert(TIMELINE_SAVE_KEY.into(), serde_json::to_value(plan)?);
+            if approve_after {
+                manifest.metadata.insert("approve_after_rebuild".into(), serde_json::Value::Bool(true));
+            } else {
+                manifest.metadata.remove("approve_after_rebuild");
+            }
+            let rebuild = async {
+                persist_edl()?;
+                if plan != TimelineSave::ExistingAudio {
+                    player.suspend_for_rebuild(&job_id).await?;
+                }
+                write_json_atomic(dir, &job.manifest_path, &manifest)?;
+                trigger_audio_rebuild(&state, &job_id).await
+            };
             if let Err(error) = rebuild.await {
+                let restore_edl = write_atomic(dir, &raw_edl_path, &original);
+                let restore_manifest = write_atomic(dir, &job.manifest_path, &original_manifest);
                 let fallback = resolve_playable_final_mkv(&state, &job).await.ok();
                 let _ = player.reload_after_rebuild(&job_id, fallback).await;
+                restore_edl.context("Could not restore edl.json after scheduling failed")?;
+                restore_manifest.context("Could not restore manifest after scheduling failed")?;
                 return Err(error);
             }
-            build_qa_view(&state, &player, job_id).await
+            log.write(job_logs::LogLevel::Info, job_logs::LogSource::Pipeline,
+                &format!("Правки сохранены, экспорт поставлен в очередь: {} мс", started.elapsed().as_millis()));
+            Ok(plan != TimelineSave::ExistingAudio)
         }
         .await,
     )
@@ -702,6 +1223,19 @@ async fn open_job_folder(job_id: String, state: State<'_, Dashboard>) -> BridgeR
                 &job_id,
             )?;
             open_directory_in_explorer(&dir)
+        }
+        .await,
+    )
+}
+
+#[tauri::command]
+async fn open_output_folder(state: State<'_, Dashboard>) -> BridgeResult<()> {
+    bridge(
+        async {
+            let output_root = state.settings.output_dir();
+            tokio::fs::create_dir_all(&output_root).await?;
+            let target = canonicalize_for_explorer(&output_root)?;
+            open_directory_in_explorer(&target)
         }
         .await,
     )
@@ -1021,7 +1555,12 @@ async fn build_qa_view(
     } else {
         read_refined_edl(dir)?
     };
-    let display_edl = refined_edl.as_ref().or(raw_edl);
+    let edit_pending = manifest.as_ref().is_some_and(|item| item.metadata.contains_key(TIMELINE_SAVE_KEY));
+    let display_edl = if edit_pending {
+        raw_edl.or(refined_edl.as_ref())
+    } else {
+        refined_edl.as_ref().or(raw_edl)
+    };
 
     let mut issues: Vec<QaFinding> = state
         .repository
@@ -1059,10 +1598,16 @@ async fn build_qa_view(
     let spans = display_edl
         .map(|edl| build_timeline_spans(edl, duration_ms))
         .unwrap_or_default();
-    let cuts = raw_edl
+    let reviewed_risks = document.as_ref().map(|doc| doc.reviewed_risks.clone()).unwrap_or_default();
+    let mut cuts = raw_edl
         .map(|edl| build_cut_views(edl, refined_edl.as_ref(), safe_cuts.as_ref().filter(|_| !transcribed)))
         .unwrap_or_default();
     let markers = build_markers(&issues, safe_cuts.as_ref(), &cuts);
+    for cut in &mut cuts {
+        if reviewed_risks.contains(&cut.refined_ms.unwrap_or(cut.raw_ms)) {
+            cut.risky = false;
+        }
+    }
 
     let manual_global_offset_ms = raw_edl
         .as_ref()
@@ -1096,7 +1641,7 @@ async fn build_qa_view(
     };
 
     let rebuilding = player.is_rebuilding(&job.event.job_id)
-        || (job.audio_only && job.event.queue_state == QueueState::Queued);
+        || (job.audio_only && job.event.queue_state == QueueState::Queued && job.event.stage != Stage::Audit);
 
     Ok(QaView {
         title: episode_title(state, &job).await,
@@ -1109,6 +1654,7 @@ async fn build_qa_view(
         manual_global_offset_ms,
         spans,
         markers,
+        reviewed_risks,
         cuts,
         artifacts,
         report,
@@ -1126,16 +1672,24 @@ fn raw_edl_path(dir: &Path, manifest: Option<&Manifest>) -> PathBuf {
 
 fn load_display_edl(dir: &Path, manifest: Option<&Manifest>) -> Result<Option<Edl>> {
     let document: Option<EditableEdl> = runner::read_json(&raw_edl_path(dir, manifest))?;
-    if !document.as_ref().is_some_and(|document| document.transcribed_phrases)
+    let edit_pending = manifest.is_some_and(|item| item.metadata.contains_key(TIMELINE_SAVE_KEY));
+    if !edit_pending
+        && !document.as_ref().is_some_and(|document| document.transcribed_phrases)
         && let Some(mut refined) = read_refined_edl(dir)?
     {
         refined.resolve_donors(dir);
+        if let Some(mut document) = document {
+            document.edl.resolve_donors(dir);
+            if same_mix_layout(&refined.segments, &document.edl.segments) {
+                return Ok(Some(document.edl));
+            }
+            refined.jp_volume_envelope = document.edl.jp_volume_envelope;
+        }
         return Ok(Some(refined));
     }
-    Ok(document.map(|document| {
-        let mut edl = document.edl;
-        edl.resolve_donors(dir);
-        edl
+    Ok(document.map(|mut document| {
+        document.edl.resolve_donors(dir);
+        document.edl
     }))
 }
 
@@ -1509,11 +2063,12 @@ fn encode_base64(bytes: &[u8]) -> String {
     out
 }
 
-async fn handle_finished_progress(app: &tauri::AppHandle, progress: &ProgressEvent) {
-    if !matches!(
+async fn refresh_rebuilt_player(app: &tauri::AppHandle, progress: &ProgressEvent) {
+    let finished = matches!(
         progress.queue_state,
         QueueState::Finished | QueueState::Cancelled
-    ) {
+    );
+    if !finished && progress.stage != Stage::Audit {
         return;
     }
     let Some(state) = app.try_state::<Dashboard>() else {
@@ -1522,17 +2077,34 @@ async fn handle_finished_progress(app: &tauri::AppHandle, progress: &ProgressEve
     let Some(player) = app.try_state::<player::Player>() else {
         return;
     };
-    if progress.queue_state == QueueState::Cancelled && !player.is_rebuilding(&progress.job_id) {
+    if !player.is_rebuilding(&progress.job_id) {
         return;
     }
-    let final_mkv = match find_job(&state, progress.job_id.clone()).await {
-        Ok(job) => resolve_playable_final_mkv(&state, &job).await.ok(),
-        Err(_) => None,
+    let started = std::time::Instant::now();
+    let job = find_job(&state, progress.job_id.clone()).await.ok();
+    if !finished {
+        // A mix-only audit cannot replace the mux again, so playback can resume now.
+        let plan = job.as_ref()
+            .and_then(|job| runner::read_json::<Manifest>(&job.manifest_path).ok().flatten())
+            .and_then(|mut manifest| manifest.metadata.remove(TIMELINE_SAVE_KEY))
+            .and_then(|value| serde_json::from_value::<TimelineSave>(value).ok());
+        if plan != Some(TimelineSave::Mix) {
+            return;
+        }
+    }
+    let final_mkv = if let Some(job) = &job {
+        resolve_playable_final_mkv(&state, job).await.ok()
+    } else {
+        None
     };
     if let Ok(true) = player
         .reload_after_rebuild(&progress.job_id, final_mkv)
         .await
     {
+        if let Some(job) = &job {
+            job_logs::JobLog::new(job).write(job_logs::LogLevel::Info, job_logs::LogSource::Pipeline,
+                &format!("Перезагрузка плеера: {} мс", started.elapsed().as_millis()));
+        }
         let _ = app.emit_to("player", "player-reloaded", &progress.job_id);
         let _ = app.emit_to("main", "player-reloaded", &progress.job_id);
     }
@@ -1662,6 +2234,10 @@ fn data_root(app: &tauri::AppHandle) -> Result<PathBuf> {
     if let Some(workspace) = workspace_root() {
         return Ok(workspace);
     }
+    #[cfg(windows)]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        return Ok(PathBuf::from(local).join("OnePaceSync"));
+    }
     Ok(app.path().app_local_data_dir()?)
 }
 
@@ -1687,16 +2263,22 @@ async fn start(app: tauri::AppHandle, root: PathBuf) -> Result<()> {
     let settings_mgr = Arc::new(settings::SettingsManager::load_or_init(&app, &root)?);
     let snapshot = settings_mgr.snapshot();
     let cache_dir = settings_mgr.cache_dir();
+    let donor_cache_dir = settings_mgr.donor_cache_dir();
     let jobs_dir = settings_mgr.jobs_dir();
+    let output_dir = settings_mgr.output_dir();
     let models_dir = settings_mgr.models_dir();
     tokio::fs::create_dir_all(&cache_dir).await?;
+    tokio::fs::create_dir_all(&donor_cache_dir).await?;
     tokio::fs::create_dir_all(&jobs_dir).await?;
+    tokio::fs::create_dir_all(&output_dir).await?;
     tokio::fs::create_dir_all(&models_dir).await?;
     app.state::<player::Player>()
         .configure(settings_mgr.settings_path.clone(), cache_dir.clone());
     let asset_scope = app.asset_protocol_scope();
     let _ = asset_scope.allow_directory(&jobs_dir, true);
     let _ = asset_scope.allow_directory(&cache_dir, true);
+    let _ = asset_scope.allow_directory(&donor_cache_dir, true);
+    let _ = asset_scope.allow_directory(&output_dir, true);
     if let Some(export_dir) = snapshot.export_library_dir.as_deref() {
         let export = settings::resolve_path_from(&root, export_dir);
         let _ = tokio::fs::create_dir_all(&export).await;
@@ -1740,14 +2322,14 @@ async fn start(app: tauri::AppHandle, root: PathBuf) -> Result<()> {
                     {
                         let phase = (progress.progress_pct * 7.0 - 400.0).clamp(0.0, 200.0);
                         let label = match (progress.queue_state, progress.stage) {
-                            (QueueState::Cancelled, _) => "Export stopped",
-                            (QueueState::Finished, _) if progress.status == JobStatus::Failed => "Export failed",
-                            (QueueState::Finished, _) => "Export finished",
-                            (_, Stage::BuildAudio) if phase < 24.9 => "Checking cut boundaries",
-                            (_, Stage::BuildAudio) if phase < 89.9 => "Rendering edited audio and muxing final MKV",
-                            (_, Stage::BuildAudio) => "Updating export visuals",
-                            (_, Stage::Audit) => "Running QA audit",
-                            _ => "Completing export",
+                            (QueueState::Cancelled, _) => "Экспорт остановлен",
+                            (QueueState::Finished, _) if progress.status == JobStatus::Failed => "Ошибка экспорта",
+                            (QueueState::Finished, _) => "Экспорт завершён",
+                            (_, Stage::BuildAudio) if phase < 24.9 => "Проверка границ склеек",
+                            (_, Stage::BuildAudio) if phase < 89.9 => "Сведение аудио и сборка MKV",
+                            (_, Stage::BuildAudio) => "Обновление материалов проверки",
+                            (_, Stage::Audit) => "Проверка качества",
+                            _ => "Завершение экспорта",
                         };
                         let percent = if progress.queue_state == QueueState::Finished
                             && progress.status != JobStatus::Failed
@@ -1756,20 +2338,26 @@ async fn start(app: tauri::AppHandle, root: PathBuf) -> Result<()> {
                         } else {
                             phase * 0.5
                         };
-                        let provider = if label == "Rendering edited audio and muxing final MKV" {
-                            audio_engine::vocal_separation::active_inference_provider()
-                        } else {
-                            "CPU".into()
-                        };
                         let _ = event_app.emit_to("player", "timeline-progress", serde_json::json!({
                             "job_id": progress.job_id,
                             "operation": "export",
                             "percent": percent,
                             "label": label,
-                            "provider": provider,
+                            "provider": "CPU",
                         }));
                     }
-                    handle_finished_progress(&event_app, &progress).await;
+                    refresh_rebuilt_player(&event_app, &progress).await;
+                    if progress.status == JobStatus::Failed
+                        && let Some(state) = event_app.try_state::<Dashboard>()
+                        && let Ok(job) = find_job(&state, progress.job_id.clone()).await
+                        && let Ok(Some(manifest)) = runner::read_json::<Manifest>(&job.manifest_path)
+                        && let Some(needs) = manifest
+                            .metadata
+                            .get("needs_donor")
+                            .and_then(|v| serde_json::from_value::<MissingDonorInfo>(v.clone()).ok())
+                    {
+                        let _ = event_app.emit_to("main", "job-needs-donor", &needs);
+                    }
                     batch_arc::emit_if_tracked(&event_app, &progress).await;
                     let _ = event_app.emit_to("main", "pipeline-progress", &progress);
                     let _ = event_app.emit_to("player", "pipeline-progress", &progress);
@@ -1838,6 +2426,12 @@ fn main() {
             sync_catalog,
             list_jobs,
             queue_batch,
+            probe_donor_url,
+            attach_local_donor,
+            attach_url_donor,
+            donor_check::check_job_donors,
+            donor_check::link_cached_donors,
+            donor_check::check_all_missing_donors,
             pause_job,
             delete_job,
             retry_job,
@@ -1847,6 +2441,7 @@ fn main() {
             inspect_qa,
             qa_artifact_image,
             open_job_folder,
+            open_output_folder,
             play_job,
             play_qa_reel,
             seek_job_marker,
@@ -1865,10 +2460,13 @@ fn main() {
             player::set_libmpv_path,
             player::browse_libmpv_path,
             player::player_prepare_fallback,
+            player::close_player,
             settings::get_app_settings,
             settings::save_app_settings,
             settings::detect_runtime_paths,
             settings::pick_directory_or_file,
+            settings::check_required_models,
+            settings::download_required_models,
             batch_arc::preview_batch_arc,
             batch_arc::start_batch_arc,
             batch_arc::cancel_batch_arc,
@@ -1880,7 +2478,10 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use audio_engine::safe_cut::{CutIssue, CutIssueCode};
+    use audio_engine::{
+        donor_resolver::register_job_sources,
+        safe_cut::{CutIssue, CutIssueCode},
+    };
 
     use super::*;
 
@@ -1913,7 +2514,40 @@ mod tests {
                     },
                 ),
             ],
+            ..Default::default()
         }
+    }
+
+    #[test]
+    fn timeline_save_reuses_rendered_audio_and_cut_boundaries_when_possible() {
+        let rendered = sample_edl();
+        let mut edited = rendered.clone();
+        edited.segments[0].text = Some("Реплика".into());
+        edited.jp_volume_envelope = vec![EnvelopePoint { time_ms: 1_000, gain: 1.0 }];
+        assert_eq!(timeline_save_kind(&edited, &rendered), TimelineSave::ExistingAudio);
+        edited.jp_volume_envelope[0].gain = 0.2;
+        assert_eq!(timeline_save_kind(&edited, &rendered), TimelineSave::Mix);
+        edited.jp_volume_envelope.clear();
+        edited.segments[0].ducking_db = -20.0;
+        assert_eq!(timeline_save_kind(&edited, &rendered), TimelineSave::Mix);
+        edited.segments[0].dst_start_ms += 1;
+        assert_eq!(timeline_save_kind(&edited, &rendered), TimelineSave::Rebuild);
+        let mut edited = rendered.clone();
+        if let EdlSegmentKind::Match { donor_file, .. } = &mut edited.segments[0].kind {
+            *donor_file = "another-episode.mkv".into();
+        }
+        assert_eq!(timeline_save_kind(&edited, &rendered), TimelineSave::Rebuild);
+    }
+
+    #[test]
+    fn reviewed_risks_round_trip_without_changing_the_audio_plan() {
+        let edl = sample_edl();
+        let mut document: EditableEdl = serde_json::from_value(serde_json::to_value(&edl).unwrap()).unwrap();
+        assert!(document.reviewed_risks.is_empty());
+        document.reviewed_risks.insert(10_000);
+        let saved: EditableEdl = serde_json::from_slice(&serde_json::to_vec(&document).unwrap()).unwrap();
+        assert_eq!(saved.reviewed_risks, BTreeSet::from([10_000]));
+        assert_eq!(timeline_save_kind(&saved.edl, &edl), TimelineSave::ExistingAudio);
     }
 
     #[test]
@@ -2021,5 +2655,191 @@ mod tests {
             strip_windows_verbatim_prefix(PathBuf::from(r"\\?\UNC\server\share\jobs\123")),
             PathBuf::from(r"\\server\share\jobs\123")
         );
+    }
+
+    #[tokio::test]
+    async fn missing_donor_recovery_preserves_one_pace_and_supports_local_and_url() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let jobs_dir = root.join("jobs");
+        let donor_cache_dir = root.join("cache").join("donors");
+        fs::create_dir_all(&jobs_dir).unwrap();
+        fs::create_dir_all(&donor_cache_dir).unwrap();
+
+        #[cfg(windows)]
+        let mock_ffprobe = {
+            let p = root.join("mock_ffprobe.cmd");
+            fs::write(
+                &p,
+                "@echo off\r\necho {\"streams\":[{\"codec_type\":\"video\"},{\"codec_type\":\"audio\"}],\"format\":{\"duration\":\"125.0\"}}\r\n",
+            )
+            .unwrap();
+            p
+        };
+        #[cfg(not(windows))]
+        let mock_ffprobe = {
+            use std::os::unix::fs::PermissionsExt;
+            let p = root.join("mock_ffprobe.sh");
+            fs::write(
+                &p,
+                "#!/bin/sh\necho '{\"streams\":[{\"codec_type\":\"video\"},{\"codec_type\":\"audio\"}],\"format\":{\"duration\":\"125.0\"}}'\n",
+            )
+            .unwrap();
+            let mut perms = fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&p, perms).unwrap();
+            p
+        };
+
+        let db_path = root.join("onepace.db");
+        let repository = Repository::open(&db_path).await.unwrap();
+        repository
+            .upsert_episode(&storage::Episode {
+                id: "293688544-001".into(),
+                arc: "Impel Down".into(),
+                episode_number: 1,
+                title: "Impel Down 01".into(),
+                original_episode_numbers: vec![422],
+            })
+            .await
+            .unwrap();
+
+        let pipeline = PipelineManager::open(&db_path, &jobs_dir, 1).await.unwrap();
+        let batch = pipeline
+            .enqueue(BatchRequest {
+                episodes: EpisodeSelection::Episodes(vec!["293688544-001".into()]),
+                studio: "Shachiburi".into(),
+                priority: 0,
+            })
+            .await
+            .unwrap();
+        let job_id = batch.job_ids[0].clone();
+        let job_dir_path = jobs_dir.join(&job_id);
+        fs::create_dir_all(&job_dir_path).unwrap();
+
+        // Подготовим сохранённый One Pace файл и состояние `needs_donor`.
+        let one_pace_path = root.join("preserved_one_pace.mkv");
+        fs::write(&one_pace_path, b"preserved-one-pace-bytes").unwrap();
+        let manifest_path = job_dir_path.join("manifest.json");
+        let now = chrono::Utc::now();
+        let mut manifest = Manifest {
+            job_id: job_id.clone(),
+            metadata: Default::default(),
+            source_paths: Default::default(),
+            stage: Stage::Download.name().into(),
+            status: JobStatus::Failed,
+            artifacts: Default::default(),
+            created_at: now,
+            updated_at: now,
+        };
+        manifest.source_paths.insert("one_pace".into(), one_pace_path.clone());
+        manifest.metadata.insert(
+            "needs_donor".into(),
+            serde_json::to_value(MissingDonorInfo {
+                job_id: job_id.clone(),
+                episode_id: "293688544-001".into(),
+                episode_number: 422,
+                studio: "Shachiburi".into(),
+                reason: "Не найден источник донора".into(),
+            })
+            .unwrap(),
+        );
+        runner::persist_manifest(&job_dir_path, &manifest_path, &mut manifest).unwrap();
+        pipeline.pause(&job_id).await.unwrap();
+
+        let job = pipeline.jobs(&RunScope::Job(job_id.clone())).await.unwrap().pop().unwrap();
+        let view = JobView::from_job(root, job.clone()).unwrap();
+        assert_eq!(view.needs_donor.as_ref().map(|n| n.episode_number), Some(422));
+
+        // 1) Восстановление локальным файлом (Drag & Drop путь): валидация ffprobe + sources.json + сохранённый One Pace.
+        let local_drop = root.join("dropped_422.mp4");
+        fs::write(&local_drop, b"dropped-local-donor-mp4").unwrap();
+        let validation = validate_media_ffprobe(&mock_ffprobe, &local_drop).await.unwrap();
+        assert!(validation.audio_streams > 0);
+        register_job_sources(
+            &job_dir_path,
+            "293688544-001",
+            &one_pace_path,
+            &[local_drop.clone()],
+            "Shachiburi",
+        )
+        .unwrap();
+        manifest.metadata.remove("needs_donor");
+        runner::persist_manifest(&job_dir_path, &manifest_path, &mut manifest).unwrap();
+        pipeline.resume(&job_id).await.unwrap();
+
+        let resumed_job = pipeline.jobs(&RunScope::Job(job_id.clone())).await.unwrap().pop().unwrap();
+        assert_eq!(resumed_job.event.queue_state, QueueState::Queued);
+        assert_eq!(fs::read(&one_pace_path).unwrap(), b"preserved-one-pace-bytes");
+        let sources_json: serde_json::Value =
+            serde_json::from_slice(&fs::read(job_dir_path.join("sources.json")).unwrap()).unwrap();
+        assert_eq!(sources_json["293688544-001"]["studio"], "Shachiburi");
+
+        // 2) Восстановление по URL страницы с плеером (`<video><source src="...">`).
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let (ct, body): (&str, Vec<u8>) = if req.starts_with("GET /ep/422 ") {
+                        (
+                            "text/html; charset=utf-8",
+                            format!("<html><video><source src=\"http://{addr}/stream/422.mp4\" label=\"Русская\"></video></html>").into_bytes(),
+                        )
+                    } else {
+                        ("video/mp4", b"downloaded-player-donor-mp4".to_vec())
+                    };
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(&body).await;
+                });
+            }
+        });
+
+        let resolver = DonorResolver::with_adapters(
+            DonorResolverConfig {
+                ffprobe: mock_ffprobe.clone(),
+                ..DonorResolverConfig::default()
+            },
+            Vec::new(),
+        )
+        .unwrap();
+        let resolved = resolver
+            .resolve_and_download_direct_url(
+                422,
+                "Shachiburi",
+                &donor_cache_dir,
+                &format!("http://{addr}/ep/{{ep}}"),
+                None,
+                &mut |_| {},
+            )
+            .await
+            .unwrap();
+        register_job_sources(
+            &job_dir_path,
+            "293688544-001",
+            &one_pace_path,
+            &[resolved.path.clone()],
+            "Shachiburi",
+        )
+        .unwrap();
+        let updated_sources: serde_json::Value =
+            serde_json::from_slice(&fs::read(job_dir_path.join("sources.json")).unwrap()).unwrap();
+        assert!(
+            updated_sources["293688544-001"]["donor"]
+                .as_str()
+                .unwrap()
+                .contains("ep_0422.mkv")
+        );
+        assert_eq!(fs::read(&one_pace_path).unwrap(), b"preserved-one-pace-bytes");
     }
 }

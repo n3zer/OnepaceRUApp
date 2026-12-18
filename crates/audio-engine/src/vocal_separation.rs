@@ -1,6 +1,6 @@
 //! Local MDX-Net vocal inference for 44.1 kHz stereo donor slices.
 
-mod model;
+pub mod model;
 #[cfg(windows)]
 mod windows_runtime;
 
@@ -263,9 +263,18 @@ fn open_session(model: &Path, device: crate::InferenceDevice) -> Result<Session>
 }
 
 async fn download(url: &str, size: usize, sha256: &str) -> Result<Vec<u8>> {
+    download_with_progress(url, size, sha256, |_, _| {}).await
+}
+
+async fn download_with_progress(
+    url: &str,
+    size: usize,
+    sha256: &str,
+    mut on_progress: impl FnMut(u64, u64) + Send,
+) -> Result<Vec<u8>> {
     let mut response = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(90))
+        .timeout(Duration::from_secs(600))
         .build()?
         .get(url)
         .send()
@@ -273,10 +282,12 @@ async fn download(url: &str, size: usize, sha256: &str) -> Result<Vec<u8>> {
         .error_for_status()?;
     let mut data = Vec::with_capacity(size);
     let mut digest = Sha256::new();
+    on_progress(0, size as u64);
     while let Some(chunk) = response.chunk().await? {
         ensure!(data.len() + chunk.len() <= size, "Unexpected download size");
         digest.update(&chunk);
         data.extend_from_slice(&chunk);
+        on_progress(data.len() as u64, size as u64);
     }
     ensure!(
         data.len() == size && format!("{:x}", digest.finalize()) == sha256,

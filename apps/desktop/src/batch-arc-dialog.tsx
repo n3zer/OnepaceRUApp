@@ -20,6 +20,7 @@ import {
   type BatchArcRunStatus,
   type PairedEpisodePreview,
 } from './api'
+import { mergeStudioChoices, stageDisplayName, statusDisposition, StudioSelect } from './ui-locale'
 
 function basename(path: string) {
   return path.split(/[/\\]/).pop() ?? path
@@ -46,7 +47,10 @@ export function BatchArcDialog({
   const dialog = useRef<HTMLDialogElement>(null)
   const [onepaceDir, setOnepaceDir] = useState('')
   const [donorDir, setDonorDir] = useState('')
-  const [studio, setStudio] = useState(settings.preferred_studios[0] ?? 'AniMedia')
+  const defaultStudio = settings.preferred_studios.find((item) => item.trim())?.trim()
+    || mergeStudioChoices(settings.preferred_studios)[0]
+    || 'AniLibria'
+  const [studio, setStudio] = useState(defaultStudio)
   const [startEpisode, setStartEpisode] = useState('')
   const [limit, setLimit] = useState('')
   const [reverifyApproved, setReverifyApproved] = useState(false)
@@ -101,7 +105,7 @@ export function BatchArcDialog({
 
   async function scanPairs() {
     if (!onepaceDir.trim() || !donorDir.trim()) {
-      setError('Select both a One Pace folder and a Donor folder first.')
+      setError('Сначала выберите папки One Pace и донора.')
       return
     }
     setScanning(true)
@@ -143,7 +147,7 @@ export function BatchArcDialog({
           ...row,
           donor_paths: nextDonors,
           enabled: nextDonors.length > 0,
-          warnings: nextDonors.length > 0 ? row.warnings.filter((w) => !w.startsWith('No matching')) : ['No donor selected'],
+          warnings: nextDonors.length > 0 ? row.warnings.filter((w) => !w.startsWith('No matching')) : ['Донор не выбран'],
         }
       }),
     )
@@ -168,7 +172,7 @@ export function BatchArcDialog({
     if (!preview) return
     const enabledCount = rows.filter((r) => r.enabled && r.donor_paths.length > 0).length
     if (enabledCount === 0) {
-      setError('Check at least one episode with matching donor media.')
+      setError('Отметьте хотя бы одну серию с выбранным файлом донора.')
       return
     }
     setStarting(true)
@@ -225,13 +229,13 @@ export function BatchArcDialog({
       <div className="dialog-heading">
         <div className="dialog-icon"><Layers size={20} /></div>
         <div>
-          <h2 id="batch-arc-title">Batch Arc Queue</h2>
+          <h2 id="batch-arc-title">Пакетная обработка арки</h2>
           <p className="settings-subtitle">
-            Pair local One Pace episodes with donor dubs sequentially
-            {settings.export_library_dir ? ` · Auto-export to ${settings.export_library_dir}` : ''}
+            Последовательное сопоставление локальных серий One Pace с озвучкой донора
+            {settings.export_library_dir ? ` · Автоэкспорт в ${settings.export_library_dir}` : ''}
           </p>
         </div>
-        <button type="button" className="icon-button" onClick={onClose} aria-label="Close Batch Arc">
+        <button type="button" className="icon-button" onClick={onClose} aria-label="Закрыть пакетную обработку арки">
           <X size={19} />
         </button>
       </div>
@@ -242,73 +246,67 @@ export function BatchArcDialog({
         <section className="settings-section">
           <div className="settings-grid">
             <label className="settings-field">
-              One Pace Arc Folder
+              Папка арки One Pace
               <div className="path-input-row">
                 <input
                   value={onepaceDir}
-                  placeholder="Select One Pace episodes directory"
+                  placeholder="Выберите папку с сериями One Pace"
                   onChange={(e) => setOnepaceDir(e.target.value)}
                 />
                 <button
                   type="button"
                   className="secondary-button"
                   disabled={!native}
-                  onClick={() => void browseDir('Select One Pace Arc Folder', setOnepaceDir)}
+                  onClick={() => void browseDir('Выберите папку арки One Pace', setOnepaceDir)}
                 >
-                  <FolderOpen size={14} />Browse
+                  <FolderOpen size={14} />Обзор
                 </button>
               </div>
             </label>
 
             <label className="settings-field">
-              Donor Dub Folder
+              Папка озвучки донора
               <div className="path-input-row">
                 <input
                   value={donorDir}
-                  placeholder="Select Russian donor episodes directory"
+                  placeholder="Выберите папку с сериями русской озвучки"
                   onChange={(e) => setDonorDir(e.target.value)}
                 />
                 <button
                   type="button"
                   className="secondary-button"
                   disabled={!native}
-                  onClick={() => void browseDir('Select Donor Dub Folder', setDonorDir)}
+                  onClick={() => void browseDir('Выберите папку озвучки донора', setDonorDir)}
                 >
-                  <FolderOpen size={14} />Browse
+                  <FolderOpen size={14} />Обзор
                 </button>
               </div>
             </label>
           </div>
 
-          <div className="settings-grid settings-grid-3">
+          <div className="settings-grid settings-grid-3 items-start">
+            <StudioSelect
+              label="Студия озвучки"
+              value={studio}
+              onChange={setStudio}
+              preferredStudios={settings.preferred_studios}
+            />
             <label className="settings-field">
-              Studio
-              <input
-                list="batch-studio-options"
-                value={studio}
-                placeholder="AniMedia"
-                onChange={(e) => setStudio(e.target.value)}
-              />
-              <datalist id="batch-studio-options">
-                {settings.preferred_studios.map((s) => <option key={s} value={s} />)}
-              </datalist>
-            </label>
-            <label className="settings-field">
-              Start Episode (optional)
+              Начальная серия (необяз.)
               <input
                 type="number"
                 min={1}
-                placeholder="e.g. 9"
+                placeholder="напр. 9"
                 value={startEpisode}
                 onChange={(e) => setStartEpisode(e.target.value)}
               />
             </label>
             <label className="settings-field">
-              Limit Episodes (optional)
+              Лимит серий (необяз.)
               <input
                 type="number"
                 min={1}
-                placeholder="All / 20"
+                placeholder="Все / 20"
                 value={limit}
                 onChange={(e) => setLimit(e.target.value)}
               />
@@ -322,7 +320,7 @@ export function BatchArcDialog({
                 checked={reverifyApproved}
                 onChange={(e) => setReverifyApproved(e.target.checked)}
               />
-              <span>Re-verify existing AutoApprove episodes</span>
+              <span>Перепроверить уже одобренные серии (AutoApprove)</span>
             </label>
             <button
               type="button"
@@ -331,7 +329,7 @@ export function BatchArcDialog({
               onClick={() => void scanPairs()}
             >
               <RefreshCw size={15} className={scanning ? 'animate-spin' : undefined} />
-              {scanning ? 'Scanning folders…' : 'Scan & Match Pairings'}
+              {scanning ? 'Сканирование…' : 'Сканировать и сопоставить'}
             </button>
           </div>
         </section>
@@ -341,7 +339,7 @@ export function BatchArcDialog({
             <div className="settings-section-head">
               <Layers size={15} />
               <h3>
-                Matched Pairs ({enabledRows} / {rows.length})
+                Найденные пары ({enabledRows} / {rows.length})
                 {preview.detected_arc ? ` · ${preview.detected_arc}` : ''}
               </h3>
               <button
@@ -351,14 +349,14 @@ export function BatchArcDialog({
                 onClick={() => void startBatch()}
               >
                 <Play size={14} />
-                {starting ? 'Starting…' : `Start Batch (${enabledRows})`}
+                {starting ? 'Запуск…' : `Запустить пакет (${enabledRows})`}
               </button>
             </div>
 
             {preview.unmatched_onepace.length > 0 && (
               <div className="batch-arc-unmatched">
                 <TriangleAlert size={14} />
-                <span>{preview.unmatched_onepace.length} One Pace file(s) could not be paired automatically.</span>
+                <span>Не удалось автоматически сопоставить файлов One Pace: {preview.unmatched_onepace.length}.</span>
               </div>
             )}
 
@@ -367,10 +365,10 @@ export function BatchArcDialog({
                 <thead>
                   <tr>
                     <th style={{ width: 32 }} />
-                    <th>Episode</th>
-                    <th>One Pace File</th>
-                    <th>Matched Donor(s)</th>
-                    <th>Status</th>
+                    <th>Серия</th>
+                    <th>Файл One Pace</th>
+                    <th>Донор</th>
+                    <th>Статус</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -379,15 +377,15 @@ export function BatchArcDialog({
                       <td>
                         <input
                           type="checkbox"
-                          aria-label={`Include EP ${row.episode_number}`}
+                          aria-label={`Включить серию ${row.episode_number}`}
                           checked={row.enabled}
                           onChange={() => toggleRow(row.episode_id)}
                         />
                       </td>
                       <td>
-                        <strong>EP {String(row.episode_number).padStart(2, '0')}</strong>
+                        <strong>Серия {String(row.episode_number).padStart(2, '0')}</strong>
                         <div className="batch-sub">{row.title}</div>
-                        <div className="batch-sub">Orig: {row.original_episode_numbers.join(', ') || '—'}</div>
+                        <div className="batch-sub">Ориг.: {row.original_episode_numbers.join(', ') || '—'}</div>
                       </td>
                       <td>
                         <span className="batch-file" title={row.one_pace_path}>
@@ -401,7 +399,7 @@ export function BatchArcDialog({
                           value={row.donor_paths[0] ?? ''}
                           onChange={(e) => updatePrimaryDonor(row.episode_id, e.target.value)}
                         >
-                          <option value="">-- Select primary donor --</option>
+                          <option value="">-- Выберите основного донора --</option>
                           {preview.available_donors.map((d) => (
                             <option key={d.path} value={d.path}>
                               {d.filename} {d.episode_numbers.length ? `[${d.episode_numbers.join(',')}]` : ''}
@@ -419,7 +417,7 @@ export function BatchArcDialog({
                             value=""
                             onChange={(e) => addExtraDonor(row.episode_id, e.target.value)}
                           >
-                            <option value="">+ Add multi-episode donor…</option>
+                            <option value="">+ Добавить доп. файл донора…</option>
                             {preview.available_donors.map((d) => (
                               <option key={d.path} value={d.path}>{d.filename}</option>
                             ))}
@@ -430,12 +428,15 @@ export function BatchArcDialog({
                         ))}
                       </td>
                       <td>
-                        {row.existing_status ? (
-                          <span className={`status-pill ${row.existing_status === 'AutoApprove' ? 'success' : row.existing_status === 'Failed' ? 'danger' : 'warning'}`}>
-                            <span />{row.existing_status}
-                          </span>
-                        ) : (
-                          <span className="batch-sub">New</span>
+                        {row.existing_status ? (() => {
+                          const existing = statusDisposition(row.existing_status, 'Finished')
+                          return (
+                            <span className={`status-pill ${existing.tone}`}>
+                              <span />{existing.label}
+                            </span>
+                          )
+                        })() : (
+                          <span className="batch-sub">Новая</span>
                         )}
                       </td>
                     </tr>
@@ -451,10 +452,10 @@ export function BatchArcDialog({
             <div className="settings-section-head">
               {runStatus.active ? <LoaderCircle size={15} className="animate-spin" /> : <CheckCircle2 size={15} />}
               <h3>
-                Live Queue ({runStatus.completed}/{runStatus.total}) · {runStatus.arc ?? 'Arc'} [{runStatus.studio}]
+                Очередь ({runStatus.completed}/{runStatus.total}) · {runStatus.arc ?? 'Арка'} [{runStatus.studio}]
               </h3>
               <span className="batch-run-counts">
-                OK {runStatus.approved} · Review {runStatus.needs_review} · Fail {runStatus.failed} · {formatDuration(runStatus.elapsed_secs)}
+                Одобр. {runStatus.approved} · Пров. {runStatus.needs_review} · Ошиб. {runStatus.failed} · {formatDuration(runStatus.elapsed_secs)}
               </span>
               {runStatus.active && (
                 <button
@@ -463,55 +464,46 @@ export function BatchArcDialog({
                   disabled={cancelling}
                   onClick={() => void cancelBatch()}
                 >
-                  <Square size={13} />{cancelling ? 'Cancelling…' : 'Cancel Batch'}
+                  <Square size={13} />{cancelling ? 'Отмена…' : 'Отменить пакет'}
                 </button>
               )}
             </div>
 
             <div className="batch-arc-queue-list">
-              {runStatus.episodes.map((ep) => (
-                <div key={ep.job_id} className="batch-queue-item">
-                  <div className="batch-queue-main">
-                    <strong>EP {String(ep.episode_number).padStart(2, '0')} · {ep.title}</strong>
-                    <div className="batch-sub">
-                      Stage: {ep.stage} ({Math.round(ep.progress_pct)}%) · Elapsed: {formatDuration(ep.elapsed_secs)}
-                      {ep.qa_score !== null ? ` · QA Score: ${ep.qa_score}` : ''}
+              {runStatus.episodes.map((ep) => {
+                const epBadge = statusDisposition(ep.status, ep.queue_state)
+                return (
+                  <div key={ep.job_id} className="batch-queue-item">
+                    <div className="batch-queue-main">
+                      <strong>Серия {String(ep.episode_number).padStart(2, '0')} · {ep.title}</strong>
+                      <div className="batch-sub">
+                        Этап: {stageDisplayName(ep.stage)} ({Math.round(ep.progress_pct)}%) · Прошло: {formatDuration(ep.elapsed_secs)}
+                        {ep.qa_score !== null ? ` · Оценка QA: ${ep.qa_score}` : ''}
+                      </div>
+                      {ep.risky_cuts.length > 0 && (
+                        <div className="batch-warn-text">Метки: {ep.risky_cuts.join(' | ')}</div>
+                      )}
+                      {ep.error && (
+                        <div className="batch-error-text"><CircleAlert size={12} /> {ep.error}</div>
+                      )}
                     </div>
-                    {ep.risky_cuts.length > 0 && (
-                      <div className="batch-warn-text">Markers: {ep.risky_cuts.join(' | ')}</div>
-                    )}
-                    {ep.error && (
-                      <div className="batch-error-text"><CircleAlert size={12} /> {ep.error}</div>
-                    )}
+                    <div className="batch-queue-right">
+                      <span className={`status-pill ${epBadge.tone}`}>
+                        <span />{epBadge.label}
+                      </span>
+                      {(ep.status === 'NeedsReview' || ep.status === 'AutoApprove') && (
+                        <button
+                          type="button"
+                          className="secondary-button"
+                          onClick={() => onOpenTimeline(ep.job_id)}
+                        >
+                          <Play size={13} />Открыть в редакторе
+                        </button>
+                      )}
+                    </div>
                   </div>
-                  <div className="batch-queue-right">
-                    <span
-                      className={`status-pill ${
-                        ep.status === 'AutoApprove'
-                          ? 'success'
-                          : ep.status === 'Failed'
-                            ? 'danger'
-                            : ep.status === 'Running'
-                              ? 'working'
-                              : ep.status === 'NeedsReview' || ep.status === 'WaitUserTrack'
-                                ? 'warning'
-                                : 'muted'
-                      }`}
-                    >
-                      <span />{ep.status}
-                    </span>
-                    {(ep.status === 'NeedsReview' || ep.status === 'AutoApprove') && (
-                      <button
-                        type="button"
-                        className="secondary-button"
-                        onClick={() => onOpenTimeline(ep.job_id)}
-                      >
-                        <Play size={13} />Open in Timeline
-                      </button>
-                    )}
-                  </div>
-                </div>
-              ))}
+                )
+              })}
             </div>
           </section>
         )}
